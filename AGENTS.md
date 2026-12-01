@@ -229,7 +229,6 @@ Runs on push/PR to `main`. Jobs:
 | `build_and_test_tvos`      | macOS 15, Xcode 26.3 | `xcodebuild test` on Apple TV simulator                                     |
 | `build_and_test_watchos`   | macOS 15, Xcode 16.4 | `xcodebuild test` on Apple Watch Series 10 (46mm) simulator                 |
 | `build_and_test_examples`  | macOS 15, Xcode 16.4 | Builds BasicExample, ObjCExample, UIKitExample, WeatherWidget, Mac Catalyst |
-| `build_braze_example`      | macOS 15, Xcode 26.3 | Builds BrazeExample for the iOS Simulator                                   |
 
 ### Release Workflow (`.github/workflows/xcframework-release.yml`)
 
@@ -304,9 +303,7 @@ This version string is used in:
 > xcodebuild test -scheme Hightouch-Package -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 > ```
 >
-> Current baselines: `swift test` = **342 tests**; simulator = **371 tests** (92 `Hightouch-Tests`
-> + 57 `HightouchBraze-Tests` + 222 `HightouchPush-Tests`), 0 failures. Check `xcrun simctl list devices available` if that
-> device name has aged out.
+> Check `xcrun simctl list devices available` for the installed simulator devices.
 
 - **`OutputReaderPlugin`**: An `.after` plugin that captures the last event for assertions. Defined in `Tests/Hightouch-Tests/Support/TestUtilities.swift`.
 - **`waitUntilStarted(analytics:)`**: Spins the run loop until the `StartupQueue` reports `running == true`. Required before asserting on events.
