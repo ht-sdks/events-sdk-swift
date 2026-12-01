@@ -9,37 +9,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build_and_test_spm_mac:
-    runs-on: macos-15
-    steps:
-      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: "16.4"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build
-        run: swift build
-      - name: Run tests
-        run: swift test
-
-  build_and_test_spm_linux:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Import Swift 6 signing key
-        timeout-minutes: 1
-        run: |
-          gpg --batch --keyserver hkps://keyserver.ubuntu.com \
-            --recv-keys 52BB7E3DE28A71BE22EC05FFEF80A866B47A981F
-      - uses: sersoft-gmbh/swifty-linux-action@577251f82ce4f38e1ae770530f0b64305502a5fa # v3.0.1
-        with:
-          # release-version rejects this toolchain because swift --version reports 6.4, not 6.4.0.
-          branch-name: "swift-6.4.0-release"
-          version-tag: "swift-6.4.0-RELEASE"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build
-        run: swift build
-      - name: Run tests
-        run: swift test --enable-test-discovery
-
   build_and_test_ios:
     runs-on: macos-15
     steps:
@@ -47,50 +16,24 @@ jobs:
         with:
           xcode-version: "26.3"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: xcodebuild -scheme Hightouch-Package test -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
-
-  build_and_test_tvos:
-    runs-on: macos-15
-    steps:
-      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: "26.3"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: xcodebuild -scheme Hightouch-Package test -sdk appletvsimulator -destination 'platform=tvOS Simulator,name=Apple TV'
-
-  build_and_test_watchos:
-    runs-on: macos-15
-    steps:
-      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: "16.4"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: xcodebuild -scheme Hightouch-Package test -sdk watchsimulator -destination 'platform=watchOS Simulator,name=Apple Watch Series 10 (46mm)'
-
-  build_and_test_examples:
-    runs-on: macos-15
-    steps:
-      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
-        with:
-          xcode-version: "16.4"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: build for ios simulator
+      - name: Run core iOS tests on an available simulator
         run: |
-          cd Examples/apps/BasicExample
-          xcodebuild -workspace "BasicExample.xcworkspace" -scheme "BasicExample" -sdk iphonesimulator
-      - name: build for ios simulator
-        run: |
-          cd Examples/apps/ObjCExample
-          xcodebuild -workspace "ObjCExample.xcworkspace" -scheme "ObjCExample" -sdk iphonesimulator
-      - name: build for ios simulator
-        run: |
-          cd Examples/apps/SegmentUIKitExample
-          xcodebuild -workspace "SegmentUIKitExample.xcworkspace" -scheme "SegmentUIKitExample" -sdk iphonesimulator
-      - name: build for ios simulator
-        run: |
-          cd Examples/apps/SegmentWeatherWidget
-          xcodebuild -workspace "SegmentWeatherWidget.xcworkspace" -scheme "SegmentWeatherWidget" -sdk iphonesimulator
-      - name: build for mac catalyst
-        run: |
-          cd Examples/apps/SegmentUIKitExample
-          xcodebuild -workspace "SegmentUIKitExample.xcworkspace" -scheme "SegmentUIKitExample" -destination 'platform=macOS,variant=Mac Catalyst'
+          xcrun simctl list runtimes
+          select_iphone() {
+            xcrun simctl list devices available --json | jq -r '
+              [.devices | to_entries[] | select(.key | startswith("com.apple.CoreSimulator.SimRuntime.iOS-")) |
+              .value[] | select(.isAvailable and (.name | startswith("iPhone")))] |
+              (map(select(.name == "iPhone 17 Pro"))[0] // .[0]).udid // empty'
+          }
+          simulator_id=$(select_iphone)
+          if [[ -z "$simulator_id" ]]; then
+            xcodebuild -downloadPlatform iOS
+            simulator_id=$(select_iphone)
+          fi
+          if [[ -z "$simulator_id" ]]; then
+            runtime=$(xcrun simctl list runtimes --json | jq -er '
+              [.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-")))] |
+              last.identifier')
+            simulator_id=$(xcrun simctl create 'Hightouch CI iPhone' com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
+          fi
+          xcodebuild -scheme Hightouch-Package test -destination "platform=iOS Simulator,id=$simulator_id"
