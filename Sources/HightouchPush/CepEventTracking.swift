@@ -34,6 +34,7 @@ enum CepEventTracking {
     /// Deliberately not `opened`, which for push means the notification opened the app.
     static let messageClicked = "clicked"
     static let messageDismissed = "dismissed"
+    static let messageConsumed = "consumed"
 
     /// Properties attached to every CEP event.
     static func baseProperties(channel: Channel = .push) -> [String: Any] {

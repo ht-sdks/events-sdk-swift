@@ -26,6 +26,13 @@ public extension HightouchMessages {
         removeDismissed(messageId: messageId)
         #endif
     }
+
+    /// Records that the user acted on a message, such as redeeming its offer, then removes it from
+    /// local storage. Unlike a dismissal, a later send can deliver the same message again.
+    static func trackConsumed(messageId: String) {
+        trackLifecycleEvent(providerEventType: CepEventTracking.messageConsumed, messageId: messageId)
+        deleteMessage(withId: messageId)
+    }
 }
 
 extension HightouchMessages {
