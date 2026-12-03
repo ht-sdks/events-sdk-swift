@@ -82,10 +82,18 @@ public class Analytics {
     
     internal func process<E: RawEvent>(incomingEvent: E, enrichments: [EnrichmentClosure]? = nil) {
         guard enabled == true else { return }
-        guard dataCollectionEnabled else { return }
-        let event = incomingEvent.applyRawEventData(store: store, enrichments: enrichments)
+        let isBypass = (incomingEvent as? TrackEvent)?.bypassDataCollection == true
+        guard dataCollectionEnabled || isBypass else { return }
+        var event = incomingEvent.applyRawEventData(store: store, enrichments: enrichments)
+        let restrictDestinations = isBypass
+        if restrictDestinations {
+            event.integrations = try? JSON([
+                IntegrationConstants.allIntegrationsKey: false,
+                SegmentDestination.Constants.integrationName.rawValue: true
+            ])
+        }
         
-        _ = timeline.process(incomingEvent: event)
+        _ = timeline.process(incomingEvent: event, restrictDestinationsToSegment: restrictDestinations)
         
         let flushPolicies = configuration.values.flushPolicies
         for policy in flushPolicies {
@@ -118,6 +126,38 @@ public class Analytics {
         default:
             break
         }
+    }
+
+    /// Replays a `StartupQueue`-buffered event. Honors `TrackEvent.bypassDataCollection` while
+    /// keeping `public func process(event:)` strictly gated by `dataCollectionEnabled`.
+    /// Returns `true` if a `bypassDataCollection` event was delivered so the caller can flush it.
+    internal func replay(event: RawEvent) -> Bool {
+        guard enabled == true else { return false }
+        let isBypass = (event as? TrackEvent)?.bypassDataCollection == true
+        guard dataCollectionEnabled || isBypass else { return false }
+        let restrictDestinations = isBypass
+        switch event {
+        case var e as TrackEvent:
+            if restrictDestinations {
+                e.integrations = try? JSON([
+                    IntegrationConstants.allIntegrationsKey: false,
+                    SegmentDestination.Constants.integrationName.rawValue: true
+                ])
+            }
+            timeline.process(incomingEvent: e, restrictDestinationsToSegment: restrictDestinations)
+            return isBypass
+        case let e as IdentifyEvent:
+            timeline.process(incomingEvent: e)
+        case let e as ScreenEvent:
+            timeline.process(incomingEvent: e)
+        case let e as GroupEvent:
+            timeline.process(incomingEvent: e)
+        case let e as AliasEvent:
+            timeline.process(incomingEvent: e)
+        default:
+            break
+        }
+        return false
     }
 }
 

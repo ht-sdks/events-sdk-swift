@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HightouchInternal) import Hightouch
 
 /// Shared CEP event constants and track helper.
 enum CepEventTracking {
@@ -25,6 +26,7 @@ enum CepEventTracking {
     /// need to repeat "Push Token".
     static let tokenRegistered = "registered"
     static let tokenDisabled = "disabled"
+    static let tokenDeleted = "deleted"
     /// Canonical event type value sent on the wire.
     static let pushOpened = "opened"
     static let pushDelivered = "delivered"
@@ -57,6 +59,17 @@ enum CepEventTracking {
     ) {
         let merged = mergedProperties(properties: properties, messageContext: messageContext, channel: channel)
         HightouchPush.analytics.track(name: name, properties: merged)
+    }
+
+    /// Track a CEP event that bypasses `dataCollectionEnabled` (used only by `wipeData()`).
+    static func trackBypassingDataCollection(
+        name: String,
+        properties: [String: Any] = [:],
+        messageContext: [String: Any] = [:],
+        channel: Channel = .push
+    ) {
+        let merged = mergedProperties(properties: properties, messageContext: messageContext, channel: channel)
+        HightouchPush.analytics.trackBypassingDataCollection(name: name, properties: merged)
     }
 
     /// Precedence (highest wins): `baseProperties` > `properties` > `messageContext`.
