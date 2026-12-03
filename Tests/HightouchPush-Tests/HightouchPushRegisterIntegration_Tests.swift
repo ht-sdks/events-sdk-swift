@@ -219,4 +219,27 @@ final class HightouchPushRegisterIntegration_Tests: XCTestCase {
         XCTAssertEqual(uploadCount, 0)
         XCTAssertEqual(stamp, 0)
     }
+
+    func testPushTokenUpdatesAndEngagementEventsWhileOptedOutEmitNothingAndReRegistrationWorksAfterOptIn() {
+        HightouchPush.register(token: tokenA)
+        HightouchPush.setDataCollectionEnabled(false)
+        let eventsBeforeOptOutActivity = output.events.count
+
+        // Token rotation and push engagement events while opted out must not emit network events.
+        HightouchPush.register(token: tokenB)
+        CepEventTracking.track(
+            name: CepEventTracking.engagementEvents,
+            properties: ["provider_event_type": CepEventTracking.pushOpened]
+        )
+
+        XCTAssertEqual(output.events.count, eventsBeforeOptOutActivity)
+        XCTAssertEqual(HightouchPush.deviceTokenHex, "0a0b0c0d", "rotated token must still be cached locally")
+
+        // Opting back in must cleanly re-register the latest cached token.
+        HightouchPush.setDataCollectionEnabled(true)
+
+        XCTAssertEqual(uploadCount, 2)
+        XCTAssertEqual(lastUploadedTokenEvent?.properties?.dictionaryValue?["provider_event_type"] as? String, "registered")
+        XCTAssertEqual(lastUploadedTokenEvent?.properties?.dictionaryValue?["token"] as? String, "0a0b0c0d")
+    }
 }

@@ -21,6 +21,7 @@ public class Analytics {
     internal var store: Store
     internal var storage: Storage
     @Atomic private var dataCollectionEnabledValue: Bool = true
+    private let dataCollectionWriteQueue = DispatchQueue(label: "dataCollection.hightouch.com")
     
     /// Enabled/disables debug logging to trace your data going through the SDK.
     public static var debugLogsEnabled = false
@@ -150,8 +151,10 @@ extension Analytics {
     public var dataCollectionEnabled: Bool {
         get { dataCollectionEnabledValue }
         set(value) {
-            dataCollectionEnabledValue = value
-            storage.write(.dataCollectionEnabled, value: value)
+            dataCollectionWriteQueue.sync {
+                dataCollectionEnabledValue = value
+                storage.write(.dataCollectionEnabled, value: value)
+            }
         }
     }
 

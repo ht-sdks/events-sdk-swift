@@ -45,6 +45,61 @@ class StorageTests: XCTestCase {
         }
     }
 
+    func testReopensEmptyOrTruncatedUnfinishedBatchWithoutLeadingComma() throws {
+        for contents in ["", "{ \"ba"] {
+            let storage = Storage(store: Store(), writeKey: UUID().uuidString)
+            defer { storage.hardReset(doYouKnowHowToUseThis: true) }
+            storage.write(.events, value: IdentifyEvent(userId: "seed"))
+            let seedFiles: [URL] = try XCTUnwrap(storage.read(.events))
+            let directory = try XCTUnwrap(seedFiles.first).deletingLastPathComponent()
+            storage.hardReset(doYouKnowHowToUseThis: true)
+
+            let file = directory.appendingPathComponent("0-hightouch-events")
+            try Data(contents.utf8).write(to: file)
+
+            storage.write(.events, value: IdentifyEvent(userId: "after-crash"))
+            let files: [URL] = try XCTUnwrap(storage.read(.events))
+            XCTAssertEqual(files.count, 1)
+            let data = try Data(contentsOf: XCTUnwrap(files.first))
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let batch = try XCTUnwrap(json["batch"] as? [[String: Any]])
+            XCTAssertEqual(batch.compactMap { $0["userId"] as? String }, ["after-crash"])
+        }
+    }
+
+    func testFinishesUnfinishedBatchAlongsideExistingTempFileAfterRestart() throws {
+        let writeKey = UUID().uuidString
+        let first = Storage(store: Store(), writeKey: writeKey)
+        defer { first.hardReset(doYouKnowHowToUseThis: true) }
+
+        first.write(.events, value: IdentifyEvent(userId: "batch-0"))
+        let flushedFirst: [URL] = try XCTUnwrap(first.read(.events))
+        XCTAssertEqual(flushedFirst.map(\.lastPathComponent), ["0-hightouch-events.temp"])
+
+        // Leave 0-hightouch-events.temp on disk (e.g., upload failed) and write to 1-hightouch-events without flushing.
+        first.write(.events, value: IdentifyEvent(userId: "batch-1"))
+
+        let restarted = Storage(store: Store(), writeKey: writeKey)
+        let files: [URL] = try XCTUnwrap(restarted.read(.events))
+        XCTAssertEqual(Set(files.map(\.lastPathComponent)), ["0-hightouch-events.temp", "1-hightouch-events.temp"])
+
+        var userIds: Set<String> = []
+        for file in files {
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            let batch = try XCTUnwrap(json["batch"] as? [[String: Any]])
+            for entry in batch {
+                if let userId = entry["userId"] as? String {
+                    userIds.insert(userId)
+                }
+            }
+            restarted.remove(file: file)
+        }
+        XCTAssertEqual(userIds, ["batch-0", "batch-1"])
+
+        let afterCleanup: [URL] = try XCTUnwrap(restarted.read(.events))
+        XCTAssertTrue(afterCleanup.isEmpty)
+    }
+
     func testFinishesUnfinishedBatchAfterRestartWithoutNewWrites() throws {
         let writeKey = UUID().uuidString
         let first = Storage(store: Store(), writeKey: writeKey)

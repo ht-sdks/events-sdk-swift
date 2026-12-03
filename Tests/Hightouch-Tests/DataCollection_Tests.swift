@@ -163,21 +163,344 @@ final class DataCollection_Tests: XCTestCase {
             .compactMap { $0["event"] as? String }
         XCTAssertEqual(uploadedEventNames, ["before restart"])
         XCTAssertFalse(restarted.hasUnsentEvents)
+
+        restarted.flush()
+        XCTAssertEqual(client.uploadedBatches.count, 1, "second flush must not re-upload or duplicate")
+    }
+
+    func testMixedFinishedTempAndUnfinishedBatchUploadAfterRestartWhileCollectionIsOff() throws {
+        let writeKey = "\(name)-mixed-restart-\(UUID().uuidString)"
+        let first = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(first)
+        waitUntilStarted(analytics: first)
+
+        let firstDest = try XCTUnwrap(first.find(pluginType: SegmentDestination.self))
+        firstDest.httpClient = RecordingHTTPClient(analytics: first, failStatusCode: 500)
+
+        first.track(name: "finished-batch-event")
+        first.flush() // Finalizes 0-hightouch-events.temp; 500 leaves it on disk.
+
+        first.track(name: "unfinished-batch-event") // Stays in unfinished 1-hightouch-events.
+        first.dataCollectionEnabled = false
+
+        let restarted = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(restarted)
+        waitUntilStarted(analytics: restarted)
+        XCTAssertFalse(restarted.dataCollectionEnabled)
+
+        let restartedDest = try XCTUnwrap(restarted.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: restarted)
+        restartedDest.httpClient = client
+
+        restarted.flush()
+
+        let uploadedEventNames = Set(
+            client.uploadedBatches
+                .flatMap { $0 }
+                .compactMap { $0["event"] as? String }
+        )
+        XCTAssertEqual(uploadedEventNames, ["finished-batch-event", "unfinished-batch-event"])
+        XCTAssertTrue(client.invalidJSONPayloads.isEmpty)
+        XCTAssertFalse(restarted.hasUnsentEvents)
+
+        let batchesAfterFirstFlush = client.uploadedBatches.count
+        restarted.flush()
+        XCTAssertEqual(client.uploadedBatches.count, batchesAfterFirstFlush)
+    }
+
+    func testEmptyOrHeaderOnlyUnfinishedFileCleanedUpThenSubsequentWriteProducesValidJSON() throws {
+        for contents in ["", "{ \"batch\": ["] {
+            let writeKey = "\(name)-crash-empty-\(UUID().uuidString)"
+            let seed = Analytics(
+                configuration: Configuration(writeKey: writeKey)
+                    .trackApplicationLifecycleEvents(false)
+                    .flushPolicies([])
+            )
+            createdAnalytics.append(seed)
+            waitUntilStarted(analytics: seed)
+
+            seed.track(name: "seed")
+            let seedFiles: [URL] = try XCTUnwrap(seed.storage.read(.events))
+            let directory = try XCTUnwrap(seedFiles.first).deletingLastPathComponent()
+            seed.storage.hardReset(doYouKnowHowToUseThis: true)
+            seed.dataCollectionEnabled = false
+
+            let unfinished = directory.appendingPathComponent("0-hightouch-events")
+            try Data(contents.utf8).write(to: unfinished)
+
+            let restarted = Analytics(
+                configuration: Configuration(writeKey: writeKey)
+                    .trackApplicationLifecycleEvents(false)
+                    .flushPolicies([])
+            )
+            createdAnalytics.append(restarted)
+            waitUntilStarted(analytics: restarted)
+            XCTAssertFalse(restarted.dataCollectionEnabled)
+
+            let dest = try XCTUnwrap(restarted.find(pluginType: SegmentDestination.self))
+            let client = RecordingHTTPClient(analytics: restarted)
+            dest.httpClient = client
+
+            restarted.flush()
+            XCTAssertTrue(client.uploadedBatches.isEmpty, "empty/header-only file must not upload an empty batch")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: unfinished.path))
+
+            restarted.dataCollectionEnabled = true
+            restarted.track(name: "after-recovery")
+            restarted.flush()
+
+            XCTAssertTrue(client.invalidJSONPayloads.isEmpty)
+            let uploadedEventNames = client.uploadedBatches
+                .flatMap { $0 }
+                .compactMap { $0["event"] as? String }
+            XCTAssertEqual(uploadedEventNames, ["after-recovery"])
+        }
+    }
+
+    func testEnabledKillSwitchSuppressesUploadWhileCollectionOffAndReEnablingUploadsPendingFiles() throws {
+        let writeKey = "\(name)-kill-switch-upload-\(UUID().uuidString)"
+        let first = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(first)
+        waitUntilStarted(analytics: first)
+
+        let firstDest = try XCTUnwrap(first.find(pluginType: SegmentDestination.self))
+        firstDest.httpClient = RecordingHTTPClient(analytics: first, failStatusCode: 500)
+        first.track(name: "pending-finished")
+        first.flush()
+        first.track(name: "pending-unfinished")
+        first.dataCollectionEnabled = false
+
+        let restarted = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(restarted)
+        waitUntilStarted(analytics: restarted)
+        XCTAssertFalse(restarted.dataCollectionEnabled)
+
+        let restartedDest = try XCTUnwrap(restarted.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: restarted)
+        restartedDest.httpClient = client
+
+        restarted.enabled = false
+        restarted.flush()
+        XCTAssertTrue(client.uploadedBatches.isEmpty, "enabled == false must suppress uploads even for pending files")
+
+        restarted.enabled = true
+        restarted.flush()
+
+        let uploadedEventNames = Set(
+            client.uploadedBatches
+                .flatMap { $0 }
+                .compactMap { $0["event"] as? String }
+        )
+        XCTAssertEqual(uploadedEventNames, ["pending-finished", "pending-unfinished"])
+        XCTAssertTrue(client.invalidJSONPayloads.isEmpty)
+        XCTAssertFalse(restarted.hasUnsentEvents)
+    }
+
+    func testTogglingDataCollectionTrueFalseTrueAcrossRestartsPersistsChoiceAndProducesValidJSON() throws {
+        let writeKey = "\(name)-toggle-restarts-\(UUID().uuidString)"
+
+        // Launch 1: default true -> track -> opt out.
+        let launch1 = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .dataCollectionEnabledByDefault(true)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(launch1)
+        waitUntilStarted(analytics: launch1)
+        launch1.track(name: "launch-1-event")
+        launch1.dataCollectionEnabled = false
+
+        // Launch 2: default true, but stored false wins; opt back in after verifying drops.
+        let launch2 = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .dataCollectionEnabledByDefault(true)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(launch2)
+        waitUntilStarted(analytics: launch2)
+        XCTAssertFalse(launch2.dataCollectionEnabled)
+        launch2.track(name: "dropped-on-launch-2")
+        launch2.dataCollectionEnabled = true
+        launch2.track(name: "launch-2-after-opt-in")
+
+        // Launch 3: default false, but stored true wins; writes produce valid JSON.
+        let launch3 = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .dataCollectionEnabledByDefault(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(launch3)
+        waitUntilStarted(analytics: launch3)
+        XCTAssertTrue(launch3.dataCollectionEnabled)
+
+        let dest = try XCTUnwrap(launch3.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: launch3)
+        dest.httpClient = client
+
+        launch3.track(name: "launch-3-event")
+        launch3.flush()
+
+        XCTAssertTrue(client.invalidJSONPayloads.isEmpty)
+        let uploadedEventNames = client.uploadedBatches
+            .flatMap { $0 }
+            .compactMap { $0["event"] as? String }
+        XCTAssertEqual(uploadedEventNames, ["launch-1-event", "launch-2-after-opt-in", "launch-3-event"])
+    }
+
+    func testIdentifyWhileOptedOutBeforeAndAfterStartupUpdatesLocalStateWithoutEmitting() throws {
+        let (analytics, output) = makeAnalytics(enabledByDefault: false)
+        let startupQueue = try XCTUnwrap(analytics.find(pluginType: StartupQueue.self))
+        let system: System = try XCTUnwrap(analytics.store.currentState())
+
+        // Before startup finishes while opted out.
+        startupQueue.running = false
+        analytics.identify(userId: "user-before-startup", traits: ["plan": "pro"])
+        XCTAssertEqual(analytics.userId, "user-before-startup")
+        XCTAssertEqual(analytics.traits()?["plan"] as? String, "pro")
+        startupQueue.runningUpdate(state: system)
+        XCTAssertTrue(output.events.isEmpty)
+
+        // After startup while still opted out.
+        analytics.identify(userId: "user-after-startup", traits: ["plan": "enterprise"])
+        XCTAssertEqual(analytics.userId, "user-after-startup")
+        XCTAssertEqual(analytics.traits()?["plan"] as? String, "enterprise")
+        XCTAssertTrue(output.events.isEmpty)
+
+        // Opt back in -> subsequent track carries updated userId.
+        analytics.dataCollectionEnabled = true
+        analytics.track(name: "post-opt-in")
+
+        let tracks = output.events.compactMap { $0 as? TrackEvent }
+        XCTAssertEqual(tracks.count, 1)
+        XCTAssertEqual(tracks.first?.userId, "user-after-startup")
+    }
+
+    func testEventHeldAtStartupIsDroppedWhenCollectionGoesOffBeforeStartupFinishes() throws {
+        let (analytics, output) = makeAnalytics()
+        let startupQueue = try XCTUnwrap(analytics.find(pluginType: StartupQueue.self))
+        let system: System = try XCTUnwrap(analytics.store.currentState())
+
+        startupQueue.running = false
+        analytics.track(name: "held at startup")
+        analytics.dataCollectionEnabled = false
+
+        startupQueue.runningUpdate(state: system)
+
+        XCTAssertTrue(output.events.isEmpty)
+    }
+
+    func testConcurrentTrackIdentifyResetDataCollectionToggleAndFlushProduceValidJSON() throws {
+        let writeKey = "\(name)-stress-\(UUID().uuidString)"
+        let analytics = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(analytics)
+        waitUntilStarted(analytics: analytics)
+
+        let dest = try XCTUnwrap(analytics.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: analytics)
+        dest.httpClient = client
+
+        let group = DispatchGroup()
+        let queues = (0..<4).map { DispatchQueue(label: "stress.\($0)", attributes: .concurrent) }
+
+        for worker in 0..<4 {
+            group.enter()
+            queues[worker].async {
+                for i in 0..<40 {
+                    switch (worker + i) % 5 {
+                    case 0:
+                        analytics.track(name: "stress-\(worker)-\(i)", properties: ["index": i])
+                    case 1:
+                        analytics.identify(userId: "user-\(worker)-\(i)")
+                    case 2:
+                        analytics.dataCollectionEnabled = (i % 2 == 0)
+                    case 3:
+                        analytics.flush()
+                    default:
+                        analytics.reset()
+                    }
+                }
+                group.leave()
+            }
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 15), .success)
+        analytics.flush()
+
+        XCTAssertTrue(client.invalidJSONPayloads.isEmpty, "concurrent operations must never corrupt batch JSON: \(client.invalidJSONPayloads)")
+        let persistedChoice: Bool? = analytics.storage.read(.dataCollectionEnabled)
+        XCTAssertEqual(
+            persistedChoice,
+            analytics.dataCollectionEnabled,
+            "in-memory and persisted dataCollectionEnabled must stay in sync under concurrent writes"
+        )
     }
 }
 
 private final class RecordingHTTPClient: HTTPClient {
-    var uploadedBatches: [[[String: Any]]] = []
+    private let lock = NSLock()
+    private let failStatusCode: Int?
+    private var _uploadedBatches: [[[String: Any]]] = []
+    private var _invalidJSONPayloads: [String] = []
+
+    var uploadedBatches: [[[String: Any]]] {
+        lock.lock(); defer { lock.unlock() }
+        return _uploadedBatches
+    }
+
+    var invalidJSONPayloads: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _invalidJSONPayloads
+    }
+
+    init(analytics: Analytics, failStatusCode: Int? = nil) {
+        self.failStatusCode = failStatusCode
+        super.init(analytics: analytics)
+    }
 
     override func startBatchUpload(
         writeKey: String,
         batch: URL,
         completion: @escaping (_ result: Result<Bool, Error>) -> Void
     ) -> URLSessionDataTask? {
-        if let data = try? Data(contentsOf: batch),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let events = json["batch"] as? [[String: Any]] {
-            uploadedBatches.append(events)
+        if let code = failStatusCode {
+            completion(.failure(HTTPClientErrors.statusCode(code: code)))
+            return nil
+        }
+        if let data = try? Data(contentsOf: batch) {
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let events = json["batch"] as? [[String: Any]] {
+                lock.lock()
+                _uploadedBatches.append(events)
+                lock.unlock()
+            } else {
+                let text = String(data: data, encoding: .utf8) ?? "<non-utf8 \(data.count) bytes>"
+                lock.lock()
+                _invalidJSONPayloads.append(text)
+                lock.unlock()
+            }
         }
         completion(.success(true))
         return nil

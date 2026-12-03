@@ -279,13 +279,22 @@ extension Storage {
             newFile = true
         } else if outputStream == nil {
             // this can happen if an instance was terminated before finishing a file.
+            let existingData: Data
             do {
-                newFile = try Data(contentsOf: storeFile) == Data(Storage.batchHeader.utf8)
+                existingData = try Data(contentsOf: storeFile)
             } catch {
                 analytics?.reportInternalError(error)
                 return
             }
-            open(file: storeFile)
+            let headerData = Data(Storage.batchHeader.utf8)
+            if existingData.count < headerData.count {
+                try? fm.removeItem(at: storeFile)
+                start(file: storeFile)
+                newFile = true
+            } else {
+                newFile = existingData == headerData
+                open(file: storeFile)
+            }
         }
         
         // Verify file size isn't too large
@@ -385,5 +394,6 @@ extension Storage {
 
         let currentFile: Int = (userDefaults?.integer(forKey: Constants.events.rawValue) ?? 0) + 1
         userDefaults?.set(currentFile, forKey: Constants.events.rawValue)
+        userDefaults?.synchronize()
     }
 }
