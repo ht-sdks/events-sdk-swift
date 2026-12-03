@@ -45,6 +45,40 @@ class StorageTests: XCTestCase {
         }
     }
 
+    func testFinishesUnfinishedBatchAfterRestartWithoutNewWrites() throws {
+        let writeKey = UUID().uuidString
+        let first = Storage(store: Store(), writeKey: writeKey)
+        defer { first.hardReset(doYouKnowHowToUseThis: true) }
+        first.write(.events, value: IdentifyEvent(userId: "before-restart"))
+
+        let restarted = Storage(store: Store(), writeKey: writeKey)
+        let files: [URL] = try XCTUnwrap(restarted.read(.events))
+        XCTAssertEqual(files.count, 1)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: XCTUnwrap(files.first))) as? [String: Any])
+        let batch = try XCTUnwrap(json["batch"] as? [[String: Any]])
+        XCTAssertEqual(batch.compactMap { $0["userId"] as? String }, ["before-restart"])
+    }
+
+    func testDeletesEmptyOrHeaderOnlyUnfinishedFileAfterRestart() throws {
+        for contents in ["", "{ \"batch\": ["] {
+            let writeKey = UUID().uuidString
+            let seed = Storage(store: Store(), writeKey: writeKey)
+            defer { seed.hardReset(doYouKnowHowToUseThis: true) }
+            seed.write(.events, value: IdentifyEvent(userId: "seed"))
+            let seedFiles: [URL] = try XCTUnwrap(seed.read(.events))
+            let directory = try XCTUnwrap(seedFiles.first).deletingLastPathComponent()
+            seed.hardReset(doYouKnowHowToUseThis: true)
+
+            let file = directory.appendingPathComponent("0-hightouch-events")
+            try Data(contents.utf8).write(to: file)
+
+            let restarted = Storage(store: Store(), writeKey: writeKey)
+            let files: [URL] = try XCTUnwrap(restarted.read(.events))
+            XCTAssertTrue(files.isEmpty, "empty/header-only file must not produce an uploadable batch")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "empty/header-only file should be deleted")
+        }
+    }
+
     override func setUpWithError() throws {
         // Put setup code here. This method is called before the invocation of each test method in the class.
     }

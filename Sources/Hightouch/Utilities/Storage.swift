@@ -340,6 +340,20 @@ extension Storage {
     }
     
     private func finish(file: URL) {
+        if self.outputStream == nil {
+            guard FileManager.default.fileExists(atPath: file.path) else {
+                return
+            }
+            guard let data = try? Data(contentsOf: file) else {
+                return
+            }
+            if data.count <= Data(Storage.batchHeader.utf8).count {
+                try? FileManager.default.removeItem(at: file)
+                return
+            }
+            open(file: file)
+        }
+
         guard let outputStream = self.outputStream else {
             // we haven't actually started a file yet and being told to flush
             // so ignore it and get out.

@@ -1,4 +1,7 @@
 import XCTest
+#if os(Linux)
+import FoundationNetworking
+#endif
 @testable @_spi(HightouchInternal) import Hightouch
 
 final class DataCollection_Tests: XCTestCase {
@@ -125,5 +128,58 @@ final class DataCollection_Tests: XCTestCase {
         analytics.track(name: "while off")
 
         XCTAssertTrue(analytics.hasUnsentEvents)
+    }
+
+    func testUnflushedEventTrackedBeforeOptOutUploadsAfterRestart() throws {
+        let writeKey = "\(name)-restart-upload"
+        let first = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(first)
+        waitUntilStarted(analytics: first)
+
+        first.track(name: "before restart")
+        first.dataCollectionEnabled = false
+
+        let restarted = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(restarted)
+        waitUntilStarted(analytics: restarted)
+        XCTAssertFalse(restarted.dataCollectionEnabled)
+
+        let destination = try XCTUnwrap(restarted.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: restarted)
+        destination.httpClient = client
+
+        restarted.flush()
+
+        let uploadedEventNames = client.uploadedBatches
+            .flatMap { $0 }
+            .compactMap { $0["event"] as? String }
+        XCTAssertEqual(uploadedEventNames, ["before restart"])
+        XCTAssertFalse(restarted.hasUnsentEvents)
+    }
+}
+
+private final class RecordingHTTPClient: HTTPClient {
+    var uploadedBatches: [[[String: Any]]] = []
+
+    override func startBatchUpload(
+        writeKey: String,
+        batch: URL,
+        completion: @escaping (_ result: Result<Bool, Error>) -> Void
+    ) -> URLSessionDataTask? {
+        if let data = try? Data(contentsOf: batch),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let events = json["batch"] as? [[String: Any]] {
+            uploadedBatches.append(events)
+        }
+        completion(.success(true))
+        return nil
     }
 }
