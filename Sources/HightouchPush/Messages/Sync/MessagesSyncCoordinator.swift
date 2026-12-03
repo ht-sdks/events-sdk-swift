@@ -153,10 +153,12 @@ final class MessagesSyncCoordinator {
             }
         }
 
-        // The server still returns dismissed messages; a closure so the log is read on the write
-        // queue, in order with dismissals' deletes.
+        // The server still returns dismissed messages, and consumed ones until it processes the
+        // event; a closure so the logs are read on the write queue, in order with the deletes. An
+        // unstamped sync's response may be incomplete, so it mustn't forget consumed ids.
+        let returnedIds = Set(response.messages.map(\.messageId))
         store.reconcile(response.messages, owner: owner, maxStoredMessages: config.maxStoredMessages, suppressing: {
-            HightouchMessages.dismissedIds(owner: owner)
+            HightouchMessages.suppressedIds(owner: owner, returnedIds: returnedIds, prunesConsumed: updatesCooldown)
         }) { [weak self] result in
             guard let self = self else { return }
             switch result {

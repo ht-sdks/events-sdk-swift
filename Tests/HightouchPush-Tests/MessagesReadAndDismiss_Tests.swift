@@ -326,5 +326,80 @@ final class MessagesReadAndDismiss_Tests: XCTestCase {
         XCTAssertEqual(log.dismissedIds(owner: alice), [])
         XCTAssertEqual(log.dismissedIds(owner: bob), ["b"])
     }
+
+    func testClearForgetsConsumptions() throws {
+        let url = tempStoreURL()
+        let owner = MessageOwner(kind: .userId, id: "alice")
+        try seed([try makeHomeMessage(id: "m1")], owner: owner, at: url)
+        initializeFacade(at: url, userId: "alice")
+
+        let consumed = expectation(description: "consumed")
+        HightouchMessages.trackConsumed(messageId: "m1") { _ in consumed.fulfill() }
+        wait(for: [consumed], timeout: 5)
+        XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), ["m1"])
+
+        let cleared = expectation(description: "cleared")
+        HightouchMessages.clearCachedMessages { _ in cleared.fulfill() }
+        wait(for: [cleared], timeout: 5)
+
+        XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), [], "suppression must be forgotten too")
+    }
+
+    // MARK: - MessageConsumptionLog
+
+    func testConsumptionRecordRefusesAPendingId() {
+        let defaults = UserDefaults(suiteName: "consume-record-\(UUID().uuidString)")!
+        let log = MessageConsumptionLog(defaults: defaults)
+        let alice = MessageOwner(kind: .userId, id: "alice")
+        let bob = MessageOwner(kind: .userId, id: "bob")
+
+        XCTAssertTrue(log.record(messageId: "m1", owner: alice))
+        XCTAssertFalse(log.record(messageId: "m1", owner: alice), "a repeat must be told apart")
+        XCTAssertTrue(log.record(messageId: "m1", owner: bob), "scoped to owner")
+        XCTAssertEqual(log.pendingIds(owner: alice), ["m1"])
+    }
+
+    func testConsumptionExpiresAfterMaxAge() {
+        let defaults = UserDefaults(suiteName: "consume-age-\(UUID().uuidString)")!
+        let log = MessageConsumptionLog(defaults: defaults)
+        let owner = MessageOwner(kind: .userId, id: "alice")
+        let consumedAt = Date()
+        let later = consumedAt.addingTimeInterval(MessageConsumptionLog.maxAge)
+
+        log.record(messageId: "m1", owner: owner, now: consumedAt)
+
+        XCTAssertEqual(log.pendingIds(owner: owner, now: later.addingTimeInterval(-1)), ["m1"])
+        XCTAssertEqual(log.pendingIds(owner: owner, now: later), [], "an id the server never clears must resurface")
+        XCTAssertTrue(log.record(messageId: "m1", owner: owner, now: later), "an expired entry doesn't block a new one")
+    }
+
+    func testConsumptionPruneForgetsIdsTheServerNoLongerReturns() {
+        let defaults = UserDefaults(suiteName: "consume-prune-\(UUID().uuidString)")!
+        let log = MessageConsumptionLog(defaults: defaults)
+        let alice = MessageOwner(kind: .userId, id: "alice")
+        let bob = MessageOwner(kind: .userId, id: "bob")
+
+        log.record(messageId: "kept", owner: alice)
+        log.record(messageId: "dropped", owner: alice)
+        log.record(messageId: "dropped", owner: bob)
+        log.prune(owner: alice, returnedIds: ["kept", "other"])
+
+        XCTAssertEqual(log.pendingIds(owner: alice), ["kept"])
+        XCTAssertEqual(log.pendingIds(owner: bob), ["dropped"], "pruning is scoped to owner")
+    }
+
+    func testConsumptionClearRemovesOnlyTheNamedOwner() {
+        let defaults = UserDefaults(suiteName: "consume-clear-\(UUID().uuidString)")!
+        let log = MessageConsumptionLog(defaults: defaults)
+        let alice = MessageOwner(kind: .userId, id: "alice")
+        let bob = MessageOwner(kind: .userId, id: "bob")
+
+        log.record(messageId: "a", owner: alice)
+        log.record(messageId: "b", owner: bob)
+        log.clear(owner: alice)
+
+        XCTAssertEqual(log.pendingIds(owner: alice), [])
+        XCTAssertEqual(log.pendingIds(owner: bob), ["b"])
+    }
 }
 #endif

@@ -59,15 +59,20 @@ final class MessagesTrackingStorage_Tests: XCTestCase {
                       "a dismissed message must not be re-inserted by the next sync")
     }
 
-    func testTrackConsumedRemovesTheMessageWithoutSuppressingResync() throws {
+    func testTrackConsumedRemovesTheMessageWithoutDismissingIt() throws {
         let (_, owner) = try setUpStore(id: "m2")
-        HightouchMessages.trackConsumed(messageId: "m2")
-        settle()
+        let done = expectation(description: "consumed")
+        var removed: Bool?
+        HightouchMessages.trackConsumed(messageId: "m2") { removed = $0; done.fulfill() }
+        wait(for: [done], timeout: 5)
 
+        XCTAssertEqual(removed, true)
         XCTAssertEqual(HightouchMessages.messageCount(matching: HightouchMessageQuery()), 0,
                        "a consumption must delete the message")
         XCTAssertFalse(HightouchMessages.dismissedIds(owner: owner).contains("m2"),
-                       "a consumed message can be delivered again, so a later sync must be free to re-insert it")
+                       "a consumed message can be delivered again, so it must not be dismissed for good")
+        XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), ["m2"],
+                       "until the server drops it, a sync must not re-insert it")
     }
 
     func testClickStillHasAttributionAfterAnImpression() throws {
