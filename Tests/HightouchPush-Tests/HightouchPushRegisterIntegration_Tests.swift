@@ -504,6 +504,121 @@ final class HightouchPushRegisterIntegration_Tests: XCTestCase {
             .compactMap { ($0["properties"] as? [String: Any])?["provider_event_type"] as? String }
         XCTAssertTrue(uploadedTypes.contains("deleted"))
         XCTAssertFalse(HightouchPush.analytics.hasUnsentEvents)
+
+        let batchesAfterRecovery = onlineClient.uploadedBatches.count
+        HightouchPush.analytics.flush()
+        XCTAssertEqual(onlineClient.uploadedBatches.count, batchesAfterRecovery)
+    }
+
+    func testWipeDataWhileAlreadyOptedOutAndStartupNotReadyDeliversOnlyDeletedAndFlushes() throws {
+        let destination = try XCTUnwrap(HightouchPush.analytics.find(pluginType: SegmentDestination.self))
+        let client = PushTestRecordingHTTPClient(analytics: HightouchPush.analytics)
+        destination.httpClient = client
+
+        HightouchPush.register(token: tokenA)
+        HightouchPush.identify(userId: "reg-integration-user")
+        HightouchPush.setDataCollectionEnabled(false)
+        HightouchPush.analytics.flush()
+        client.uploadedBatches.removeAll()
+
+        let startupQueue = try XCTUnwrap(HightouchPush.analytics.find(pluginType: StartupQueue.self))
+        let system: System = try XCTUnwrap(HightouchPush.analytics.store.currentState())
+
+        startupQueue.running = false
+        HightouchPush.analytics.track(name: "dropped-before-wipe")
+        HightouchPush.wipeData()
+        HightouchPush.analytics.track(name: "dropped-after-wipe")
+
+        XCTAssertTrue(client.uploadedBatches.isEmpty)
+        startupQueue.runningUpdate(state: system)
+
+        let uploaded = client.uploadedBatches.flatMap { $0 }
+        XCTAssertEqual(uploaded.count, 1)
+        let props = try XCTUnwrap(uploaded.first?["properties"] as? [String: Any])
+        XCTAssertEqual(props["provider_event_type"] as? String, "deleted")
+        XCTAssertEqual(props["userId"] as? String, "reg-integration-user")
+        XCTAssertNil(uploaded.first?["bypassDataCollection"])
+        XCTAssertNil(uploaded.first?["_bypassDataCollection"])
+    }
+
+    func testWipeDataQueuedBeforeStartupWithMixedEventsDeliversOnlyDeleted() throws {
+        let destination = try XCTUnwrap(HightouchPush.analytics.find(pluginType: SegmentDestination.self))
+        let client = PushTestRecordingHTTPClient(analytics: HightouchPush.analytics)
+        destination.httpClient = client
+
+        HightouchPush.register(token: tokenA)
+        HightouchPush.analytics.flush()
+        client.uploadedBatches.removeAll()
+
+        let startupQueue = try XCTUnwrap(HightouchPush.analytics.find(pluginType: StartupQueue.self))
+        let system: System = try XCTUnwrap(HightouchPush.analytics.store.currentState())
+
+        let thirdParty = PushTestThirdPartyDestination()
+        HightouchPush.analytics.add(plugin: thirdParty)
+        HightouchPush.analytics.manuallyEnableDestination(plugin: thirdParty)
+
+        startupQueue.running = false
+        HightouchPush.analytics.track(name: "queued-track")
+        HightouchPush.identify(userId: "queued-user")
+        HightouchPush.wipeData()
+        HightouchPush.analytics.track(name: "after-wipe-track")
+
+        startupQueue.runningUpdate(state: system)
+
+        XCTAssertTrue(thirdParty.receivedTrackEvents.isEmpty)
+        let uploaded = client.uploadedBatches.flatMap { $0 }
+        XCTAssertEqual(uploaded.count, 1)
+        XCTAssertEqual(uploaded.first?["event"] as? String, "CEP Push Token Events")
+        let props = try XCTUnwrap(uploaded.first?["properties"] as? [String: Any])
+        XCTAssertEqual(props["provider_event_type"] as? String, "deleted")
+        XCTAssertEqual(props["userId"] as? String, "queued-user")
+    }
+
+    func testWipeDataOptBackInRegisterNewTokenAndWipeAgainEmitsSecondDeletedWithNewToken() throws {
+        let expectedDeviceId = try XCTUnwrap(HightouchPush.deviceId)
+        HightouchPush.register(token: tokenA)
+        HightouchPush.wipeData()
+
+        HightouchPush.setDataCollectionEnabled(true)
+        HightouchPush.register(token: tokenB)
+        HightouchPush.wipeData()
+
+        let deletions = tokenEvents(ofType: "deleted")
+        XCTAssertEqual(deletions.count, 2)
+        XCTAssertEqual(deletions[0].properties?.dictionaryValue?["token"] as? String, "01020304")
+        XCTAssertEqual(deletions[0].properties?.dictionaryValue?["device_id"] as? String, expectedDeviceId)
+        XCTAssertEqual(deletions[1].properties?.dictionaryValue?["token"] as? String, "0a0b0c0d")
+        XCTAssertEqual(deletions[1].properties?.dictionaryValue?["device_id"] as? String, expectedDeviceId)
+    }
+
+    func testWipeDataWhileOptedInWithThirdPartyDestinationSkipsThirdPartyAndSetsWireIntegrations() throws {
+        let thirdParty = PushTestThirdPartyDestination()
+        HightouchPush.analytics.add(plugin: thirdParty)
+        HightouchPush.analytics.manuallyEnableDestination(plugin: thirdParty)
+
+        let destination = try XCTUnwrap(HightouchPush.analytics.find(pluginType: SegmentDestination.self))
+        let client = PushTestRecordingHTTPClient(analytics: HightouchPush.analytics)
+        destination.httpClient = client
+
+        HightouchPush.register(token: tokenA)
+        HightouchPush.analytics.track(name: "normal-event-before-wipe")
+        XCTAssertTrue(thirdParty.receivedTrackEvents.contains { $0.event == "normal-event-before-wipe" })
+        let thirdPartyCountBeforeWipe = thirdParty.receivedTrackEvents.count
+
+        // Call wipeData() directly while dataCollectionEnabled == true.
+        XCTAssertTrue(HightouchPush.isDataCollectionEnabled)
+        HightouchPush.wipeData()
+
+        XCTAssertFalse(HightouchPush.isDataCollectionEnabled)
+        XCTAssertEqual(thirdParty.receivedTrackEvents.count, thirdPartyCountBeforeWipe)
+
+        let uploaded = client.uploadedBatches.flatMap { $0 }
+        let deleted = try XCTUnwrap(uploaded.first { ($0["properties"] as? [String: Any])?["provider_event_type"] as? String == "deleted" })
+        let integrations = try XCTUnwrap(deleted["integrations"] as? [String: Any])
+        XCTAssertEqual(integrations["All"] as? Bool, false)
+        XCTAssertEqual(integrations["Segment.io"] as? Bool, true)
+        XCTAssertNil(deleted["bypassDataCollection"])
+        XCTAssertNil(deleted["_bypassDataCollection"])
     }
 }
 

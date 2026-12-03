@@ -108,7 +108,7 @@ internal class Mediator {
                     if !restrictDestinationsToSegment || plugin is SegmentDestination {
                         _ = plugin.execute(event: r)
                     }
-                } else {
+                } else if !restrictDestinationsToSegment {
                     result = plugin.execute(event: r)
                 }
             }

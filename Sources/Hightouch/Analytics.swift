@@ -85,7 +85,7 @@ public class Analytics {
         let isBypass = (incomingEvent as? TrackEvent)?.bypassDataCollection == true
         guard dataCollectionEnabled || isBypass else { return }
         var event = incomingEvent.applyRawEventData(store: store, enrichments: enrichments)
-        let restrictDestinations = isBypass && !dataCollectionEnabled
+        let restrictDestinations = isBypass
         if restrictDestinations {
             event.integrations = try? JSON([
                 IntegrationConstants.allIntegrationsKey: false,
@@ -135,7 +135,7 @@ public class Analytics {
         guard enabled == true else { return false }
         let isBypass = (event as? TrackEvent)?.bypassDataCollection == true
         guard dataCollectionEnabled || isBypass else { return false }
-        let restrictDestinations = isBypass && !dataCollectionEnabled
+        let restrictDestinations = isBypass
         switch event {
         case var e as TrackEvent:
             if restrictDestinations {
