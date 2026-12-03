@@ -34,6 +34,11 @@ public protocol RawEvent: Codable {
 
 public struct TrackEvent: RawEvent {
     @Noncodable public var enrichments: [EnrichmentClosure]? = nil
+    @Noncodable private var _bypassDataCollection: Bool? = nil
+    internal var bypassDataCollection: Bool {
+        get { _bypassDataCollection == true }
+        set { _bypassDataCollection = newValue }
+    }
     public var type: String? = "track"
     public var anonymousId: String? = nil
     public var messageId: String? = nil
@@ -55,6 +60,7 @@ public struct TrackEvent: RawEvent {
     public init(existing: TrackEvent) {
         self.init(event: existing.event, properties: existing.properties)
         applyRawEventData(event: existing)
+        self.bypassDataCollection = existing.bypassDataCollection
     }
 }
 

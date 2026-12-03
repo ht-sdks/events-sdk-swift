@@ -51,8 +51,14 @@ extension StartupQueue {
             queuedEvents.removeAll()
             return events
         }
+        var shouldFlush = false
         for event in pending {
-            analytics?.process(event: event)
+            if analytics?.replay(event: event) == true {
+                shouldFlush = true
+            }
+        }
+        if shouldFlush {
+            analytics?.flush()
         }
     }
 }

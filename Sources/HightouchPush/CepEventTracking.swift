@@ -4,7 +4,7 @@ import Foundation
 /// Shared CEP event constants and track helper.
 enum CepEventTracking {
 
-    static let pushTokenEvents = DeviceDeletionRequest.eventName
+    static let pushTokenEvents = "CEP Push Token Events"
     static let engagementEvents = "CEP Engagement Events"
 
     /// The channel an event belongs to. Sent as `channel_type`; also selects `_ht_cep_source`.
@@ -26,8 +26,7 @@ enum CepEventTracking {
     /// need to repeat "Push Token".
     static let tokenRegistered = "registered"
     static let tokenDisabled = "disabled"
-    /// Core lets this one type through while data collection is off, so it is defined there.
-    static let tokenDeleted = DeviceDeletionRequest.eventType
+    static let tokenDeleted = "deleted"
     /// Canonical event type value sent on the wire.
     static let pushOpened = "opened"
     static let pushDelivered = "delivered"
@@ -60,6 +59,17 @@ enum CepEventTracking {
     ) {
         let merged = mergedProperties(properties: properties, messageContext: messageContext, channel: channel)
         HightouchPush.analytics.track(name: name, properties: merged)
+    }
+
+    /// Track a CEP event that bypasses `dataCollectionEnabled` (used only by `wipeData()`).
+    static func trackBypassingDataCollection(
+        name: String,
+        properties: [String: Any] = [:],
+        messageContext: [String: Any] = [:],
+        channel: Channel = .push
+    ) {
+        let merged = mergedProperties(properties: properties, messageContext: messageContext, channel: channel)
+        HightouchPush.analytics.trackBypassingDataCollection(name: name, properties: merged)
     }
 
     /// Precedence (highest wins): `baseProperties` > `properties` > `messageContext`.

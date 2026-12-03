@@ -25,7 +25,10 @@ public class Timeline {
     }
     
     @discardableResult
-    internal func process<E: RawEvent>(incomingEvent: E) -> E? {
+    internal func process<E: RawEvent>(
+        incomingEvent: E,
+        restrictDestinationsToSegment: Bool = false
+    ) -> E? {
         // Deliberate divergence from Segment upstream: capture the per-call enrichments up front so they survive plugins that return a fresh event (upstream drops them).
         let enrichments = incomingEvent.enrichments
         // apply .before and .enrichment types first ...
@@ -47,7 +50,11 @@ public class Timeline {
         // once the event enters a destination, we don't want
         // to know about changes that happen there. those changes
         // are to only be received by the destination.
-        _ = applyPlugins(type: .destination, event: enrichmentResult)
+        _ = applyPlugins(
+            type: .destination,
+            event: enrichmentResult,
+            restrictDestinationsToSegment: restrictDestinationsToSegment
+        )
         
         // apply .after plugins ...
         let afterResult = applyPlugins(type: .after, event: enrichmentResult)
@@ -56,10 +63,17 @@ public class Timeline {
     }
     
     // helper method used by DestinationPlugins and Timeline
-    internal func applyPlugins<E: RawEvent>(type: PluginType, event: E?) -> E? {
+    internal func applyPlugins<E: RawEvent>(
+        type: PluginType,
+        event: E?,
+        restrictDestinationsToSegment: Bool = false
+    ) -> E? {
         var result: E? = event
         if let mediator = plugins[type], let e = event {
-            result = mediator.execute(event: e)
+            result = mediator.execute(
+                event: e,
+                restrictDestinationsToSegment: restrictDestinationsToSegment
+            )
         }
         return result
     }
@@ -80,7 +94,10 @@ internal class Mediator {
     }
 
     internal var plugins = [Plugin]()
-    internal func execute<T: RawEvent>(event: T) -> T? {
+    internal func execute<T: RawEvent>(
+        event: T,
+        restrictDestinationsToSegment: Bool = false
+    ) -> T? {
         var result: T? = event
         
         plugins.forEach { (plugin) in
@@ -88,7 +105,9 @@ internal class Mediator {
                 // Drop the event return because we don't care about the
                 // final result.
                 if plugin is DestinationPlugin {
-                    _ = plugin.execute(event: r)
+                    if !restrictDestinationsToSegment || plugin is SegmentDestination {
+                        _ = plugin.execute(event: r)
+                    }
                 } else {
                     result = plugin.execute(event: r)
                 }

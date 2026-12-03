@@ -1,4 +1,7 @@
 import XCTest
+#if os(Linux)
+import FoundationNetworking
+#endif
 @testable import Hightouch
 @testable import HightouchPush
 
@@ -407,5 +410,140 @@ final class HightouchPushRegisterIntegration_Tests: XCTestCase {
         XCTAssertEqual(registrations.count, registrationsBefore + 1)
         XCTAssertNil(registrations.last?.userId)
         XCTAssertEqual(registrations.last?.properties?.dictionaryValue?["token"] as? String, "01020304")
+    }
+
+    func testPublicTrackOfDeletedTokenEventIsDroppedWhileCollectionIsOff() {
+        HightouchPush.setDataCollectionEnabled(false)
+
+        HightouchPush.analytics.track(
+            name: "CEP Push Token Events",
+            properties: ["provider_event_type": "deleted"]
+        )
+
+        XCTAssertTrue(tokenEvents(ofType: "deleted").isEmpty)
+    }
+
+    func testWipeDataDoesNotDeliverToThirdPartyDestinationWhileOff() throws {
+        let thirdParty = PushTestThirdPartyDestination()
+        HightouchPush.analytics.add(plugin: thirdParty)
+        HightouchPush.analytics.manuallyEnableDestination(plugin: thirdParty)
+
+        HightouchPush.register(token: tokenA)
+        HightouchPush.identify(userId: "reg-integration-user")
+        let thirdPartyCountBeforeWipe = thirdParty.receivedTrackEvents.count
+
+        HightouchPush.wipeData()
+
+        let deletions = tokenEvents(ofType: "deleted")
+        XCTAssertEqual(deletions.count, 1)
+        XCTAssertEqual(deletions.first?.integrations?.dictionaryValue?["All"] as? Bool, false)
+        XCTAssertEqual(deletions.first?.integrations?.dictionaryValue?["Segment.io"] as? Bool, true)
+        XCTAssertEqual(thirdParty.receivedTrackEvents.count, thirdPartyCountBeforeWipe)
+    }
+
+    func testWipeDataSurvivesStartupQueueAndFlushesWhenReady() throws {
+        let startupQueue = try XCTUnwrap(HightouchPush.analytics.find(pluginType: StartupQueue.self))
+        let system: System = try XCTUnwrap(HightouchPush.analytics.store.currentState())
+        let destination = try XCTUnwrap(HightouchPush.analytics.find(pluginType: SegmentDestination.self))
+        let client = PushTestRecordingHTTPClient(analytics: HightouchPush.analytics)
+        destination.httpClient = client
+
+        HightouchPush.register(token: tokenA)
+        HightouchPush.identify(userId: "reg-integration-user")
+        HightouchPush.analytics.flush()
+        client.uploadedBatches.removeAll()
+
+        startupQueue.running = false
+        HightouchPush.wipeData()
+        XCTAssertTrue(tokenEvents(ofType: "deleted").isEmpty)
+        XCTAssertTrue(client.uploadedBatches.isEmpty)
+
+        startupQueue.runningUpdate(state: system)
+
+        XCTAssertEqual(tokenEvents(ofType: "deleted").count, 1)
+        let uploadedTypes = client.uploadedBatches
+            .flatMap { $0 }
+            .compactMap { ($0["properties"] as? [String: Any])?["provider_event_type"] as? String }
+        XCTAssertEqual(uploadedTypes, ["deleted"])
+    }
+
+    func testWipeDataSurvivesInterruptedRestartBeforeUploadCompletes() throws {
+        let writeKey = "\(name)-wipe-restart-\(UUID().uuidString)"
+        HightouchPush.initialize(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([]),
+            config: HightouchPushConfig(appId: "reg-integration-app")
+        )
+        waitUntilStarted(analytics: HightouchPush.analytics)
+        let firstDest = try XCTUnwrap(HightouchPush.analytics.find(pluginType: SegmentDestination.self))
+        let offlineClient = PushTestRecordingHTTPClient(analytics: HightouchPush.analytics, failUploads: true)
+        firstDest.httpClient = offlineClient
+
+        HightouchPush.register(token: tokenA)
+        HightouchPush.wipeData()
+
+        // Simulate app restart with collection persisted as off before the upload succeeded.
+        HightouchPush.initialize(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .flushPolicies([]),
+            config: HightouchPushConfig(appId: "reg-integration-app")
+        )
+        waitUntilStarted(analytics: HightouchPush.analytics)
+        XCTAssertFalse(HightouchPush.isDataCollectionEnabled)
+
+        let restartedDest = try XCTUnwrap(HightouchPush.analytics.find(pluginType: SegmentDestination.self))
+        let onlineClient = PushTestRecordingHTTPClient(analytics: HightouchPush.analytics)
+        restartedDest.httpClient = onlineClient
+
+        HightouchPush.analytics.flush()
+
+        let uploadedTypes = onlineClient.uploadedBatches
+            .flatMap { $0 }
+            .compactMap { ($0["properties"] as? [String: Any])?["provider_event_type"] as? String }
+        XCTAssertTrue(uploadedTypes.contains("deleted"))
+        XCTAssertFalse(HightouchPush.analytics.hasUnsentEvents)
+    }
+}
+
+private final class PushTestThirdPartyDestination: DestinationPlugin {
+    let type = PluginType.destination
+    let key = "PushTestThirdPartyDestination"
+    let timeline = Timeline()
+    weak var analytics: Analytics?
+    var receivedTrackEvents: [TrackEvent] = []
+
+    func track(event: TrackEvent) -> TrackEvent? {
+        receivedTrackEvents.append(event)
+        return event
+    }
+}
+
+private final class PushTestRecordingHTTPClient: HTTPClient {
+    let failUploads: Bool
+    var uploadedBatches: [[[String: Any]]] = []
+
+    init(analytics: Analytics, failUploads: Bool = false) {
+        self.failUploads = failUploads
+        super.init(analytics: analytics)
+    }
+
+    override func startBatchUpload(
+        writeKey: String,
+        batch: URL,
+        completion: @escaping (_ result: Result<Bool, Error>) -> Void
+    ) -> URLSessionDataTask? {
+        if failUploads {
+            completion(.failure(HTTPClientErrors.statusCode(code: 503)))
+            return nil
+        }
+        if let data = try? Data(contentsOf: batch),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let events = json["batch"] as? [[String: Any]] {
+            uploadedBatches.append(events)
+        }
+        completion(.success(true))
+        return nil
     }
 }

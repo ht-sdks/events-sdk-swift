@@ -426,7 +426,7 @@ extension HightouchPush {
         guard deviceId != nil || token != nil else { return }
 
         var properties: [String: Any] = [
-            DeviceDeletionRequest.eventTypeProperty: CepEventTracking.tokenDeleted,
+            "provider_event_type": CepEventTracking.tokenDeleted,
             "platform": "ios",
         ]
         if let token {
@@ -435,7 +435,7 @@ extension HightouchPush {
         if let userId = _currentUserId {
             properties["userId"] = userId
         }
-        CepEventTracking.track(name: CepEventTracking.pushTokenEvents, properties: properties)
+        CepEventTracking.trackBypassingDataCollection(name: CepEventTracking.pushTokenEvents, properties: properties)
         analytics.flush()
     }
 }

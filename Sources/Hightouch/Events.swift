@@ -154,6 +154,25 @@ extension Analytics {
         let event = TrackEvent(event: name, properties: props)
         process(incomingEvent: event)
     }
+
+    /// Tracks an event that is allowed through even while `dataCollectionEnabled` is `false`
+    /// (for example, `HightouchPush.wipeData()`'s device deletion request). The `enabled` kill
+    /// switch still applies, and while collection is off delivery is restricted to
+    /// `SegmentDestination` (with cloud-mode `integrations` set accordingly).
+    @_spi(HightouchInternal)
+    public func trackBypassingDataCollection(name: String, properties: [String: Any]? = nil) {
+        var props: JSON? = nil
+        if let properties = properties {
+            do {
+                props = try JSON(properties)
+            } catch {
+                reportInternalError(error, fatal: true)
+            }
+        }
+        var event = TrackEvent(event: name, properties: props)
+        event.bypassDataCollection = true
+        process(incomingEvent: event)
+    }
     
     /// Associate a user with their unique ID and record traits about them.
     /// - Parameters:

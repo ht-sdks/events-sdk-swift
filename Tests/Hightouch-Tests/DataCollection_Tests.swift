@@ -458,43 +458,142 @@ final class DataCollection_Tests: XCTestCase {
         )
     }
 
-    private func trackTokenEvent(_ analytics: Analytics, type: String) {
-        analytics.track(
-            name: DeviceDeletionRequest.eventName,
-            properties: [DeviceDeletionRequest.eventTypeProperty: type]
-        )
-    }
-
-    private func tokenEventTypes(_ output: OutputReaderPlugin) -> [String] {
-        output.events.compactMap {
-            ($0 as? TrackEvent)?.properties?.dictionaryValue?[DeviceDeletionRequest.eventTypeProperty] as? String
-        }
-    }
-
-    func testDeviceDeletionRequestIsTheOnlyEventDeliveredWhileOff() {
+    func testPublicTrackWithDeletionPayloadIsDroppedWhileOff() {
         let (analytics, output) = makeAnalytics(enabledByDefault: false)
 
-        trackTokenEvent(analytics, type: "registered")
-        trackTokenEvent(analytics, type: "disabled")
-        analytics.track(name: "deleted")
-        trackTokenEvent(analytics, type: DeviceDeletionRequest.eventType)
+        analytics.track(
+            name: "CEP Push Token Events",
+            properties: ["provider_event_type": "deleted"]
+        )
 
-        XCTAssertEqual(tokenEventTypes(output), ["deleted"])
-        XCTAssertEqual(output.events.count, 1)
+        XCTAssertTrue(output.events.isEmpty)
     }
 
-    func testDeviceDeletionRequestHeldAtStartupIsDeliveredWithCollectionOff() throws {
+    func testPublicProcessDropsBypassMarkedEventWhileOff() {
+        let (analytics, output) = makeAnalytics(enabledByDefault: false)
+        var event = TrackEvent(event: "bypass", properties: nil)
+        event.bypassDataCollection = true
+
+        analytics.process(event: event)
+
+        XCTAssertTrue(output.events.isEmpty)
+    }
+
+    func testTrackBypassingDataCollectionIsDeliveredWhileOffAndNotEncodedOnWire() throws {
+        let (analytics, output) = makeAnalytics(enabledByDefault: false)
+
+        analytics.track(name: "dropped")
+        analytics.trackBypassingDataCollection(
+            name: "CEP Push Token Events",
+            properties: ["provider_event_type": "deleted"]
+        )
+
+        let tracks = output.events.compactMap { $0 as? TrackEvent }
+        XCTAssertEqual(tracks.count, 1)
+        let delivered = try XCTUnwrap(tracks.first)
+        XCTAssertEqual(delivered.event, "CEP Push Token Events")
+        XCTAssertEqual(delivered.properties?.dictionaryValue?["provider_event_type"] as? String, "deleted")
+        XCTAssertEqual(delivered.integrations?.dictionaryValue?["All"] as? Bool, false)
+        XCTAssertEqual(delivered.integrations?.dictionaryValue?["Segment.io"] as? Bool, true)
+
+        let encoded = try JSONEncoder().encode(delivered)
+        let jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(jsonObject["bypassDataCollection"])
+        XCTAssertNil(jsonObject["_bypassDataCollection"])
+    }
+
+    func testTrackBypassingDataCollectionWhileOffSkipsThirdPartyDestinations() throws {
+        let (analytics, _) = makeAnalytics()
+        let thirdParty = RecordingThirdPartyDestination()
+        analytics.add(plugin: thirdParty)
+        analytics.manuallyEnableDestination(plugin: thirdParty)
+
+        let segmentDest = try XCTUnwrap(analytics.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: analytics)
+        segmentDest.httpClient = client
+
+        analytics.track(name: "while on")
+        XCTAssertEqual(thirdParty.receivedEventNames, ["while on"])
+
+        analytics.dataCollectionEnabled = false
+        analytics.trackBypassingDataCollection(
+            name: "CEP Push Token Events",
+            properties: ["provider_event_type": "deleted"]
+        )
+        analytics.flush()
+
+        XCTAssertEqual(thirdParty.receivedEventNames, ["while on"], "third-party destinations must not receive bypass events while off")
+        let uploadedEventNames = client.uploadedBatches
+            .flatMap { $0 }
+            .compactMap { $0["event"] as? String }
+        XCTAssertEqual(uploadedEventNames, ["while on", "CEP Push Token Events"])
+    }
+
+    func testTrackBypassingDataCollectionHeldAtStartupIsDeliveredAndFlushedWithCollectionOff() throws {
         let (analytics, output) = makeAnalytics(enabledByDefault: false)
         let startupQueue = try XCTUnwrap(analytics.find(pluginType: StartupQueue.self))
         let system: System = try XCTUnwrap(analytics.store.currentState())
+        let thirdParty = RecordingThirdPartyDestination()
+        analytics.add(plugin: thirdParty)
+        analytics.manuallyEnableDestination(plugin: thirdParty)
+        let segmentDest = try XCTUnwrap(analytics.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: analytics)
+        segmentDest.httpClient = client
 
         startupQueue.running = false
-        trackTokenEvent(analytics, type: DeviceDeletionRequest.eventType)
+        analytics.trackBypassingDataCollection(
+            name: "CEP Push Token Events",
+            properties: ["provider_event_type": "deleted"]
+        )
         XCTAssertTrue(output.events.isEmpty)
+        XCTAssertTrue(client.uploadedBatches.isEmpty)
 
         startupQueue.runningUpdate(state: system)
 
-        XCTAssertEqual(tokenEventTypes(output), ["deleted"])
+        XCTAssertEqual(trackNames(output), ["CEP Push Token Events"])
+        XCTAssertTrue(thirdParty.receivedEventNames.isEmpty)
+        let uploadedEventNames = client.uploadedBatches
+            .flatMap { $0 }
+            .compactMap { $0["event"] as? String }
+        XCTAssertEqual(uploadedEventNames, ["CEP Push Token Events"])
+    }
+
+    func testUnflushedBypassEventUploadsAfterRestartWhileCollectionIsOff() throws {
+        let writeKey = "\(name)-restart-bypass-\(UUID().uuidString)"
+        let first = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .dataCollectionEnabledByDefault(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(first)
+        waitUntilStarted(analytics: first)
+
+        first.trackBypassingDataCollection(
+            name: "CEP Push Token Events",
+            properties: ["provider_event_type": "deleted"]
+        )
+
+        let restarted = Analytics(
+            configuration: Configuration(writeKey: writeKey)
+                .trackApplicationLifecycleEvents(false)
+                .dataCollectionEnabledByDefault(false)
+                .flushPolicies([])
+        )
+        createdAnalytics.append(restarted)
+        waitUntilStarted(analytics: restarted)
+
+        let destination = try XCTUnwrap(restarted.find(pluginType: SegmentDestination.self))
+        let client = RecordingHTTPClient(analytics: restarted)
+        destination.httpClient = client
+
+        restarted.flush()
+
+        let uploadedEventNames = client.uploadedBatches
+            .flatMap { $0 }
+            .compactMap { $0["event"] as? String }
+        XCTAssertEqual(uploadedEventNames, ["CEP Push Token Events"])
+        XCTAssertFalse(restarted.hasUnsentEvents)
     }
 
     func testEventHeldAtStartupIsDroppedWhenCollectionGoesOffBeforeStartupFinishes() throws {
@@ -511,13 +610,38 @@ final class DataCollection_Tests: XCTestCase {
         XCTAssertTrue(output.events.isEmpty)
     }
 
-    func testKillSwitchDropsDeviceDeletionRequest() {
+    func testKillSwitchDropsBypassDataCollectionEvent() {
         let (analytics, output) = makeAnalytics()
 
         analytics.enabled = false
-        trackTokenEvent(analytics, type: DeviceDeletionRequest.eventType)
+        analytics.trackBypassingDataCollection(
+            name: "CEP Push Token Events",
+            properties: ["provider_event_type": "deleted"]
+        )
 
         XCTAssertTrue(output.events.isEmpty)
+    }
+
+    func testTrackEventInitExistingPreservesBypassDataCollection() {
+        var original = TrackEvent(event: "bypass", properties: nil)
+        original.bypassDataCollection = true
+
+        let copy = TrackEvent(existing: original)
+
+        XCTAssertTrue(copy.bypassDataCollection)
+    }
+}
+
+private final class RecordingThirdPartyDestination: DestinationPlugin {
+    let type = PluginType.destination
+    let key = "ThirdPartyDestination"
+    let timeline = Timeline()
+    weak var analytics: Analytics?
+    var receivedEventNames: [String] = []
+
+    func track(event: TrackEvent) -> TrackEvent? {
+        receivedEventNames.append(event.event)
+        return event
     }
 }
 
