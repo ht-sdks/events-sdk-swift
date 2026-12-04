@@ -141,6 +141,9 @@ public final class HightouchPush {
         if let token = _apnsToken {
             analytics.setDeviceToken(hexEncode(token))
         }
+        if analytics.find(pluginType: DeviceIdPlugin.self) == nil {
+            analytics.add(plugin: DeviceIdPlugin())
+        }
         configureBadgeFeatures(config: config)
         configureForegroundHeartbeat()
         if let messagesConfig = config.messages {
