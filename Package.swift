@@ -20,15 +20,11 @@ let package = Package(
         .library(
             name: "HightouchPush",
             targets: ["HightouchPush"]),
-        .library(
-            name: "HightouchBraze",
-            targets: ["HightouchBraze"]),
     ],
     dependencies: [
         // Dependencies declare other packages that this package depends on.
         // .package(url: /* package url */, from: "1.0.0"),
         .package(url: "https://github.com/segmentio/Sovran-Swift.git", from: "1.1.0"),
-        .package(url: "https://github.com/braze-inc/braze-swift-sdk", "12.0.0"..<"19.0.0"),
     ],
     targets: [
         // Targets are the basic building blocks of a package. A target can define a module or a test suite.
@@ -43,12 +39,6 @@ let package = Package(
             name: "HightouchPush",
             dependencies: ["Hightouch"],
             path: "Sources/HightouchPush"),
-        .target(
-            name: "HightouchBraze",
-            dependencies: [
-                "Hightouch",
-                .product(name: "BrazeKit", package: "braze-swift-sdk", condition: .when(platforms: [.iOS, .tvOS, .macCatalyst, .visionOS])),
-            ]),
         .testTarget(
             name: "Hightouch-Tests",
             dependencies: ["Hightouch"]),
@@ -56,8 +46,5 @@ let package = Package(
             name: "HightouchPush-Tests",
             dependencies: ["HightouchPush", "Hightouch"],
             path: "Tests/HightouchPush-Tests"),
-        .testTarget(
-            name: "HightouchBraze-Tests",
-            dependencies: ["HightouchBraze"]),
     ]
 )
