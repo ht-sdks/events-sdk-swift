@@ -487,6 +487,60 @@ final class MessagesSync_Tests: XCTestCase {
         XCTAssertEqual(store.messages(matching: HightouchMessageQuery(), owner: owner).map { $0.messageId }, ["m1"])
     }
 
+    // MARK: - Consumed messages
+
+    func testASyncThatStillReturnsAConsumedMessageDoesNotReinsertIt() throws {
+        let store = try makeStore()
+        let analytics = makeAnalytics(writeKey: "\(name)-consumed-returned")
+        let owner = MessageOwner(kind: .userId, id: "alice-\(name)")
+        let coordinator = makeCoordinator(analytics: analytics, store: store, ownerProvider: { _ in owner })
+        MessageConsumptionLog().record(messageId: "m1", owner: owner)
+        defer { MessageConsumptionLog().clear(owner: owner) }
+
+        StubMessagesURLProtocol.enqueue(status: 200, body: try messagesBody(["m1", "m2"]))
+        _ = try syncSync(coordinator)
+
+        XCTAssertEqual(store.messages(matching: HightouchMessageQuery(), owner: owner).map { $0.messageId }, ["m2"],
+                       "the server hasn't processed the consumption yet, so m1 must stay gone")
+        XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), ["m1"])
+    }
+
+    func testOnceTheServerDropsAConsumedMessageALaterSendDeliversItAgain() throws {
+        let store = try makeStore()
+        let analytics = makeAnalytics(writeKey: "\(name)-consumed-redelivered")
+        let owner = MessageOwner(kind: .userId, id: "alice-\(name)")
+        let coordinator = makeCoordinator(analytics: analytics, store: store, ownerProvider: { _ in owner })
+        MessageConsumptionLog().record(messageId: "m1", owner: owner)
+        defer { MessageConsumptionLog().clear(owner: owner) }
+
+        StubMessagesURLProtocol.enqueue(status: 200, body: try messagesBody(["m2"]))
+        _ = try syncSync(coordinator)
+        XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), [])
+
+        StubMessagesURLProtocol.enqueue(status: 200, body: try messagesBody(["m1", "m2"]))
+        _ = try syncSync(coordinator)
+
+        XCTAssertEqual(Set(store.messages(matching: HightouchMessageQuery(), owner: owner).map { $0.messageId }), ["m1", "m2"],
+                       "unlike a dismissal, a consumption must not block a later send")
+    }
+
+    func testAnUnstampedSyncDoesNotForgetAConsumedMessage() throws {
+        let store = try makeStore()
+        let analytics = makeAnalytics(writeKey: "\(name)-consumed-unstamped")
+        let owner = MessageOwner(kind: .userId, id: "alice-\(name)")
+        let coordinator = makeCoordinator(analytics: analytics, store: store, ownerProvider: { _ in owner })
+        MessageConsumptionLog().record(messageId: "m1", owner: owner)
+        defer { MessageConsumptionLog().clear(owner: owner) }
+
+        StubMessagesURLProtocol.enqueue(status: 200, body: try messagesBody([]))
+        let synced = expectation(description: "identity sync")
+        coordinator.sync(force: true, updatesCooldown: false) { _ in synced.fulfill() }
+        wait(for: [synced], timeout: 5)
+
+        XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), ["m1"],
+                       "an early identity-change response may be incomplete")
+    }
+
     // MARK: - No device token, no fetch
 
     // Stored: an NSEntityDescription doesn't retain its model, so a computed model leaves `entity` dangling.

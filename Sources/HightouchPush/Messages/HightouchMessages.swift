@@ -54,6 +54,7 @@ public final class HightouchMessages {
             #endif
         }
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
+        MessageConsumptionLog().clear()
         resetMessagesSyncStateForTesting()
         #endif
     }
@@ -129,7 +130,8 @@ public final class HightouchMessages {
     #endif
 
     /// Returns cached messages matching `query` for the current user. Reading doesn't remove
-    /// anything; a message stays until it's dismissed, expires or the server stops returning it.
+    /// anything; a message stays until it's dismissed or consumed, expires, or the server stops
+    /// returning it.
     /// Right after `initialize`, this and the other synchronous reads wait for the store to open;
     /// use `loadMessages(matching:)` to avoid blocking the main thread.
     public static func messages(matching query: HightouchMessageQuery) -> [HightouchMessage] {
@@ -220,10 +222,39 @@ public final class HightouchMessages {
     static func dismissedIds(owner: MessageOwner) -> Set<String> {
         Set(MessageDismissalLog().dismissedIds(owner: owner))
     }
+
+    /// Records before deleting, as `removeDismissed` does. `track` runs before the delete is
+    /// enqueued, so the event still reads the message's context, and not at all for a message that
+    /// isn't cached or was already consumed, so a double tap sends one event.
+    static func removeConsumed(messageId: String, completion: ((Bool) -> Void)?, track: () -> Void) {
+        guard let (store, owner) = currentStoreAndOwner(),
+              store.message(withId: messageId, owner: owner) != nil,
+              MessageConsumptionLog().record(messageId: messageId, owner: owner) else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        track()
+        store.delete(messageId: messageId, owner: owner) { removed in
+            if removed > 0 {
+                notifyChange(HightouchMessagesChange(insertedIds: [], updatedIds: [], removedIds: [messageId]))
+            }
+            DispatchQueue.main.async { completion?(removed > 0) }
+        }
+    }
+
+    /// Ids a sync must not re-insert. `returnedIds` must be the response's full set when
+    /// `prunesConsumed` is true: a consumed id the server stopped returning is forgotten.
+    static func suppressedIds(owner: MessageOwner, returnedIds: Set<String>, prunesConsumed: Bool) -> Set<String> {
+        let consumed = MessageConsumptionLog()
+        if prunesConsumed {
+            consumed.prune(owner: owner, returnedIds: returnedIds)
+        }
+        return dismissedIds(owner: owner).union(consumed.pendingIds(owner: owner))
+    }
     #endif
 
-    /// Discards the current user's cached messages and forgets which were dismissed, so the next sync
-    /// repopulates from the server. Completes on the main queue with the number discarded.
+    /// Discards the current user's cached messages and forgets which were dismissed or consumed, so
+    /// the next sync repopulates from the server. Completes on the main queue with the number discarded.
     public static func clearCachedMessages(completion: ((Int) -> Void)? = nil) {
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
         guard let (store, owner) = currentStoreAndOwner() else {
@@ -231,6 +262,7 @@ public final class HightouchMessages {
             return
         }
         MessageDismissalLog().clear(owner: owner)
+        MessageConsumptionLog().clear(owner: owner)
         store.deleteAll(owner: owner) { removedIds in
             if !removedIds.isEmpty {
                 notifyChange(HightouchMessagesChange(insertedIds: [], updatedIds: [], removedIds: removedIds))
