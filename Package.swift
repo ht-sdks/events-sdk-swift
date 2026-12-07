@@ -38,7 +38,8 @@ let package = Package(
         .target(
             name: "HightouchPush",
             dependencies: ["Hightouch"],
-            path: "Sources/HightouchPush"),
+            path: "Sources/HightouchPush",
+            resources: [.process("Resources")]),
         .testTarget(
             name: "Hightouch-Tests",
             dependencies: ["Hightouch"]),
