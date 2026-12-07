@@ -22,6 +22,15 @@ Starting with `events-sdk-swift` 2.0.0, add the `HightouchBraze` product from th
 See [BrazeExample](https://github.com/ht-sdks/events-sdk-swift-braze/tree/main/Examples/apps/BrazeExample)
 for an app that integrates both packages.
 
+### Privacy manifest
+
+The `Hightouch` and `HightouchPush` products each ship a `PrivacyInfo.xcprivacy` declaring the
+data the SDK itself collects: User ID, Device ID, and Product Interaction. Xcode merges them into
+your app's privacy report.
+
+Data you pass in yourself, such as email, name, or phone number in `identify` traits or `track`
+properties, is specific to your app. Declare those data types in your app's own privacy manifest.
+
 ## Example
 
 For example, in a lifecycle method such as `didFinishLaunchingWithOptions` in iOS:
