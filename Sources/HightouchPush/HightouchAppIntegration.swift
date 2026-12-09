@@ -89,10 +89,22 @@ public enum HightouchAppIntegration {
     /// delegate (within the OS's ~30 second background budget) is not truncated. In every other
     /// case (non-Hightouch push, badge-only silent push, no delegate) the handler completes
     /// immediately with .noData.
+    ///
+    /// Every push first re-reads the OS notification permission and reports a change, so a user
+    /// who turned notifications off without reopening the app is caught by the next silent push.
     public static func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        HightouchPush.refreshNotificationPermissionOnPushWake {
+            handleRemoteNotification(userInfo, completionHandler: completionHandler)
+        }
+    }
+
+    private static func handleRemoteNotification(
+        _ userInfo: [AnyHashable: Any],
+        completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         // Checked before HTPushPayload, whose guard drops a command push that has no messageId.
         if HTMessageCommand(userInfo) != nil {
