@@ -97,9 +97,15 @@ public enum HightouchAppIntegration {
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
-        HightouchPush.refreshNotificationPermissionOnPushWake {
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: !flushesWhenHandled(userInfo)) {
             handleRemoteNotification(userInfo, completionHandler: completionHandler)
         }
+    }
+
+    /// Whether handling the push flushes on its own: a command push does once its `delivered`
+    /// event is tracked, provided messages are enabled.
+    static func flushesWhenHandled(_ userInfo: [AnyHashable: Any]) -> Bool {
+        HTMessageCommand(userInfo) != nil && HightouchMessages.isInitialized
     }
 
     private static func handleRemoteNotification(

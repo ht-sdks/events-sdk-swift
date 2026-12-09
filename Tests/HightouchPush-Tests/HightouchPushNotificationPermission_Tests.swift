@@ -9,8 +9,9 @@ import UIKit
 import UserNotifications
 #endif
 
-/// `os_notification_permission` on push token events, driven through a fake permission reader that
-/// completes synchronously so no test touches the real notification centre.
+/// `os_notification_permission` on push token events, driven through a fake permission reader so no
+/// test touches the real notification centre. The reader completes synchronously unless a test
+/// defers it, as the real one completes later on the main queue.
 final class HightouchPushNotificationPermission_Tests: XCTestCase {
 
     private let apnsKey = "com.hightouch.push.apnsToken"
@@ -22,10 +23,14 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
 
     private var reader: FakeNotificationPermissionReader!
     private var output: OutputReaderPlugin!
+    private var originalApplicationIsActive: (() -> Bool)!
 
     override func setUp() {
         super.setUp()
         clearStoredState()
+        HightouchPush.resetForcedUploadForTesting()
+        originalApplicationIsActive = HightouchPush.applicationIsActive
+        HightouchPush.applicationIsActive = { false }
         reader = FakeNotificationPermissionReader()
         HightouchPush.notificationPermissionReader = reader
         initializeAndAttachOutput()
@@ -34,6 +39,8 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
     override func tearDown() {
         HightouchPush.analytics.storage.hardReset(doYouKnowHowToUseThis: true)
         HightouchPush.notificationPermissionReader = SystemNotificationPermissionReader()
+        HightouchPush.applicationIsActive = originalApplicationIsActive
+        HightouchPush.resetForcedUploadForTesting()
         clearStoredState()
         super.tearDown()
     }
@@ -98,6 +105,30 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
         XCTAssertEqual(reader.readCount, readsBefore + 1)
         XCTAssertEqual(HightouchPush.cachedNotificationPermission, .authorized)
         XCTAssertTrue(registrations.isEmpty, "initialize only reads; the APNs callback or a foreground registers")
+    }
+
+    func testInitializeWhileTheAppIsAlreadyActiveRegistersAChangedPermission() {
+        HightouchPush.register(token: tokenA)
+        XCTAssertNil(permission(of: registrations.last))
+        HightouchPush.applicationIsActive = { true }
+        reader.permission = .authorized
+
+        initializeAndAttachOutput()
+
+        XCTAssertEqual(lastReported, "authorized", "no didBecomeActive follows a lazy initialize, so it reports now")
+        XCTAssertEqual(registrations.count, 1)
+        XCTAssertEqual(permission(of: registrations.last), "authorized")
+    }
+
+    func testInitializeWhileTheAppIsAlreadyActiveWithAnUnchangedPermissionUploadsNothing() {
+        reader.permission = .authorized
+        HightouchPush.refreshNotificationPermission()
+        HightouchPush.register(token: tokenA)
+        HightouchPush.applicationIsActive = { true }
+
+        initializeAndAttachOutput()
+
+        XCTAssertTrue(registrations.isEmpty)
     }
 
     // MARK: - register(token:)
@@ -220,6 +251,74 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
         XCTAssertEqual(permission(of: registrations.last), "ephemeral")
     }
 
+    func testRefreshWaitsForAnAsynchronousRead() {
+        HightouchPush.register(token: tokenA)
+        reader.defersCompletion = true
+        reader.permission = .denied
+        var completed = false
+
+        HightouchPush.refreshNotificationPermission { completed = true }
+
+        XCTAssertFalse(completed)
+        XCTAssertEqual(registrations.count, 1)
+
+        reader.completePendingReads()
+
+        XCTAssertTrue(completed)
+        XCTAssertEqual(registrations.count, 2)
+        XCTAssertEqual(permission(of: registrations.last), "denied")
+    }
+
+    func testRegisterWhileAReadIsPendingStampsThePreviousValueAndTheReadThenReportsTheNewOne() {
+        reader.permission = .authorized
+        HightouchPush.refreshNotificationPermission()
+        HightouchPush.register(token: tokenA)
+        reader.defersCompletion = true
+        reader.permission = .denied
+        HightouchPush.refreshNotificationPermission()
+
+        HightouchPush.register(token: tokenB)
+        XCTAssertEqual(permission(of: registrations.last), "authorized")
+
+        reader.completePendingReads()
+        XCTAssertEqual(registrations.count, 3)
+        XCTAssertEqual(permission(of: registrations.last), "denied")
+    }
+
+    func testRefreshFromABackgroundThreadDoesItsWorkAndCompletesOnTheMainThread() {
+        HightouchPush.register(token: tokenA)
+        reader.permission = .denied
+        let completed = expectation(description: "refresh completion")
+
+        DispatchQueue.global().async {
+            HightouchPush.refreshNotificationPermission {
+                XCTAssertTrue(Thread.isMainThread)
+                completed.fulfill()
+            }
+        }
+        wait(for: [completed], timeout: 5)
+
+        XCTAssertEqual(reader.readsOnMainThread.last, true)
+        XCTAssertEqual(registrations.count, 2)
+        XCTAssertEqual(permission(of: registrations.last), "denied")
+    }
+
+    func testAReaderCompletingOnABackgroundQueueStillRegistersOnTheMainThread() {
+        HightouchPush.register(token: tokenA)
+        reader.completionQueue = DispatchQueue.global()
+        reader.permission = .provisional
+        let completed = expectation(description: "refresh completion")
+
+        HightouchPush.refreshNotificationPermission {
+            XCTAssertTrue(Thread.isMainThread)
+            completed.fulfill()
+        }
+        wait(for: [completed], timeout: 5)
+
+        XCTAssertEqual(registrations.count, 2)
+        XCTAssertEqual(permission(of: registrations.last), "provisional")
+    }
+
     func testRefreshBeforeInitializeDoesNothingButStillCompletes() {
         HightouchPush.register(token: tokenA)
         reader.permission = .denied
@@ -309,6 +408,83 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
 
         XCTAssertEqual(registrations.count, 1)
         XCTAssertNil(lastReported)
+    }
+
+    // MARK: - Silent push wake
+
+    private func attachFlushCounter() -> FlushCountingPlugin {
+        let counter = FlushCountingPlugin()
+        HightouchPush.analytics.add(plugin: counter)
+        return counter
+    }
+
+    func testPushWakeWaitsForTheReadBeforeHandlingThePush() {
+        HightouchPush.register(token: tokenA)
+        reader.defersCompletion = true
+        reader.permission = .denied
+        var registrationsWhenHandled: Int?
+
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: true) {
+            registrationsWhenHandled = self.registrations.count
+        }
+        XCTAssertNil(registrationsWhenHandled, "the push must not be handled before the read completes")
+
+        reader.completePendingReads()
+
+        XCTAssertEqual(registrationsWhenHandled, 2)
+        XCTAssertEqual(permission(of: registrations.last), "denied")
+    }
+
+    func testPushWakeInTheBackgroundFlushesTheUploadBeforeHandlingThePush() {
+        HightouchPush.register(token: tokenA)
+        let flushes = attachFlushCounter()
+        reader.permission = .denied
+        var flushesWhenHandled: Int?
+
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: true) {
+            flushesWhenHandled = flushes.flushCount
+        }
+
+        XCTAssertEqual(flushesWhenHandled, 1)
+    }
+
+    func testPushWakeLeavesTheFlushToAPushThatFlushesWhenHandled() {
+        HightouchPush.register(token: tokenA)
+        let flushes = attachFlushCounter()
+        reader.permission = .denied
+        var handled = false
+
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: false) { handled = true }
+
+        XCTAssertTrue(handled)
+        XCTAssertEqual(registrations.count, 2, "the upload is still tracked, for the push's own flush to send")
+        XCTAssertEqual(flushes.flushCount, 0)
+    }
+
+    func testPushWakeInTheForegroundDoesNotFlush() {
+        HightouchPush.register(token: tokenA)
+        let flushes = attachFlushCounter()
+        HightouchPush.applicationIsActive = { true }
+        reader.permission = .denied
+
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: true) {}
+
+        XCTAssertEqual(registrations.count, 2)
+        XCTAssertEqual(flushes.flushCount, 0)
+    }
+
+    func testPushWakeWithoutAnUploadDoesNotFlush() {
+        reader.permission = .authorized
+        HightouchPush.refreshNotificationPermission()
+        HightouchPush.register(token: tokenA)
+        let flushes = attachFlushCounter()
+        var handled = false
+
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: true) { handled = true }
+
+        XCTAssertTrue(handled)
+        XCTAssertEqual(registrations.count, 1)
+        XCTAssertEqual(flushes.flushCount, 0)
     }
 
     // MARK: - iOS: status mapping, foreground and silent push wake
@@ -420,6 +596,34 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
         XCTAssertEqual(registrations.count, 1)
     }
 
+    private let commandPush: [AnyHashable: Any] = [
+        "aps": ["content-available": 1],
+        "hightouch": ["command": ["verb": "syncMessages"]],
+    ]
+
+    func testACommandPushFlushesWhenHandledOnlyWhileMessagesAreEnabled() {
+        HightouchMessages.resetForTesting()
+        defer { HightouchMessages.resetForTesting() }
+        XCTAssertFalse(HightouchAppIntegration.flushesWhenHandled(commandPush), "messages off: nothing flushes it")
+
+        var config = HightouchPushConfig(appId: "os-permission-app")
+        var messages = HightouchMessagesConfig()
+        messages.syncOnLaunch = false
+        config.messages = messages
+        HightouchMessages.testStoreLocation = .ephemeral
+        HightouchPush.initialize(configuration: Configuration(writeKey: "\(name)-os-permission"), config: config)
+
+        XCTAssertTrue(HightouchAppIntegration.flushesWhenHandled(commandPush))
+    }
+
+    func testAPlainOrCustomDataPushDoesNotFlushWhenHandled() {
+        XCTAssertFalse(HightouchAppIntegration.flushesWhenHandled(["aps": ["content-available": 1]]))
+        XCTAssertFalse(HightouchAppIntegration.flushesWhenHandled([
+            "aps": ["content-available": 1],
+            "hightouch": ["messageId": "push-msg-1", "customData": ["foo": "bar"]],
+        ]))
+    }
+
     func testSilentPushWakeStillRunsTheCustomDataDelegate() {
         let delegate = RecordingSilentPushDelegate()
         var config = HightouchPushConfig(appId: "os-permission-app")
@@ -443,13 +647,44 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
     #endif
 }
 
-private final class FakeNotificationPermissionReader: NotificationPermissionReading {
+/// Mutated by the test on the main thread only, so unchecked.
+private final class FakeNotificationPermissionReader: NotificationPermissionReading, @unchecked Sendable {
     var permission: OsNotificationPermission?
-    private(set) var readCount = 0
+    /// Holds each completion until `completePendingReads()`, like a real read still in flight.
+    var defersCompletion = false
+    /// Completes asynchronously on this queue instead of on the caller's thread.
+    var completionQueue: DispatchQueue?
+    private(set) var readsOnMainThread: [Bool] = []
+    private var pending: [(OsNotificationPermission?) -> Void] = []
 
-    func read(completion: @escaping (OsNotificationPermission?) -> Void) {
-        readCount += 1
-        completion(permission)
+    var readCount: Int { readsOnMainThread.count }
+
+    func read(completion: @escaping @Sendable (OsNotificationPermission?) -> Void) {
+        readsOnMainThread.append(Thread.isMainThread)
+        let permission = permission
+        if defersCompletion {
+            pending.append(completion)
+        } else if let completionQueue {
+            completionQueue.async { completion(permission) }
+        } else {
+            completion(permission)
+        }
+    }
+
+    func completePendingReads() {
+        let completions = pending
+        pending.removeAll()
+        completions.forEach { $0(permission) }
+    }
+}
+
+private final class FlushCountingPlugin: UtilityPlugin {
+    let type = PluginType.after
+    weak var analytics: Analytics?
+    private(set) var flushCount = 0
+
+    func flush() {
+        flushCount += 1
     }
 }
 

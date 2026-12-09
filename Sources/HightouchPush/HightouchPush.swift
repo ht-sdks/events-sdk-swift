@@ -147,9 +147,14 @@ public final class HightouchPush {
         }
         configureBadgeFeatures(config: config)
         configureForegroundHeartbeat()
-        // Only warms the cache for the APNs callback, which stamps it synchronously. A foreground
-        // launch registers from didBecomeActive, a background push launch from the push wake.
-        notificationPermissionReader.read(completion: cacheNotificationPermission)
+        // An app initialized once already active gets no didBecomeActive this session, so it
+        // reports a change now. Otherwise only warm the cache for the APNs callback, which stamps
+        // it synchronously; didBecomeActive or the push wake registers.
+        if applicationIsActive() {
+            refreshNotificationPermission()
+        } else {
+            warmNotificationPermissionCache()
+        }
         if let messagesConfig = config.messages {
             HightouchMessages.initialize(analytics: analytics, config: messagesConfig)
         }
@@ -231,11 +236,7 @@ extension HightouchPush {
         CepEventTracking.track(name: CepEventTracking.pushTokenEvents, properties: properties)
         // A registered event without the property clears the stored value, so the next value read
         // must count as a change.
-        if let permission {
-            UserDefaults.standard.set(permission.rawValue, forKey: lastReportedOsNotificationPermissionKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: lastReportedOsNotificationPermissionKey)
-        }
+        storeNotificationPermission(permission, forKey: lastReportedOsNotificationPermissionKey)
 
         if forceUpload {
             analytics.flush()
@@ -267,11 +268,36 @@ extension HightouchPush {
             .flatMap(OsNotificationPermission.init(rawValue:))
     }
 
-    private static func cacheNotificationPermission(_ permission: OsNotificationPermission?) {
+    private static func storeNotificationPermission(_ permission: OsNotificationPermission?, forKey key: String) {
         if let permission {
-            UserDefaults.standard.set(permission.rawValue, forKey: osNotificationPermissionKey)
+            UserDefaults.standard.set(permission.rawValue, forKey: key)
         } else {
-            UserDefaults.standard.removeObject(forKey: osNotificationPermissionKey)
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    /// Whether the app is in the foreground. `false` off iOS, and off the main thread, where UIKit
+    /// state must not be read. A test seam.
+    static var applicationIsActive: () -> Bool = {
+        #if os(iOS) || targetEnvironment(macCatalyst)
+        Thread.isMainThread && UIApplication.shared.applicationState == .active
+        #else
+        false
+        #endif
+    }
+
+    /// The SDK state is not synchronized and is otherwise touched on the main thread only.
+    private static func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async { work() }
+        }
+    }
+
+    private static func warmNotificationPermissionCache() {
+        notificationPermissionReader.read { permission in
+            onMain { storeNotificationPermission(permission, forKey: osNotificationPermissionKey) }
         }
     }
 
@@ -282,9 +308,11 @@ extension HightouchPush {
     /// system permission alert closes, and when a silent push wakes the app. Call it right after
     /// your own permission request returns to report the answer without waiting for that.
     ///
-    /// Does nothing before `initialize()`. Until an APNs token has been registered it only stores
-    /// the value, which the first "registered" event then carries. `completion` runs once the read
-    /// and any upload are done; on iOS that is on the main queue.
+    /// Safe to call from any thread, such as the completion handler of
+    /// `UNUserNotificationCenter.requestAuthorization`. Does nothing before `initialize()`. Until
+    /// an APNs token has been registered it only stores the value, which the first "registered"
+    /// event then carries. `completion` runs on the main queue once the read and any upload are
+    /// done.
     public static func refreshNotificationPermission(completion: (() -> Void)? = nil) {
         refreshNotificationPermissionReportingUpload { _ in completion?() }
     }
@@ -292,18 +320,43 @@ extension HightouchPush {
     /// `refreshNotificationPermission`, reporting whether it tracked a "registered" event.
     /// `isInitialized` is a test seam.
     static func refreshNotificationPermissionReportingUpload(
-        isInitialized: @autoclosure () -> Bool = HightouchPush.isInitialized,
+        isInitialized: @escaping @autoclosure () -> Bool = HightouchPush.isInitialized,
         completion: @escaping (_ uploaded: Bool) -> Void
     ) {
-        guard isInitialized() else {
-            completion(false)
-            return
+        onMain {
+            guard isInitialized() else {
+                completion(false)
+                return
+            }
+            notificationPermissionReader.read { permission in
+                onMain {
+                    storeNotificationPermission(permission, forKey: osNotificationPermissionKey)
+                    let uploaded = _apnsToken.map { performRegister(token: $0) } ?? false
+                    completion(uploaded)
+                }
+            }
         }
-        notificationPermissionReader.read { permission in
-            cacheNotificationPermission(permission)
-            let uploaded = _apnsToken.map { performRegister(token: $0) } ?? false
-            completion(uploaded)
+    }
+
+    /// Re-check the permission when a silent push wakes the app, then run `next`. iOS gives the app
+    /// no code path for a visible push, so this is the only receive-time check.
+    ///
+    /// A backgrounded process can be suspended before its next scheduled flush, so an upload is
+    /// flushed at once unless `flushUpload` is false: a push that flushes once handled carries the
+    /// upload with it, and flushing now as well would make that later flush a no-op, because
+    /// `SegmentDestination` skips a flush while an upload is in flight.
+    static func refreshNotificationPermissionOnPushWake(flushUpload: Bool, then next: @escaping () -> Void) {
+        let isForeground = applicationIsActive()
+        refreshNotificationPermissionReportingUpload { uploaded in
+            if uploaded, flushUpload, !isForeground {
+                analytics.flush()
+            }
+            next()
         }
+    }
+
+    static func resetForcedUploadForTesting() {
+        _forceUploadNextRegister = false
     }
 }
 
@@ -554,19 +607,6 @@ extension HightouchPush {
     /// the OS `didRegister` callback handles the first upload.
     static func handleForegroundHeartbeat() {
         refreshNotificationPermission()
-    }
-
-    /// Re-check the permission when a silent push wakes the app, then run `next`. iOS gives the app
-    /// no code path for a visible push, so this is the only receive-time check. A backgrounded
-    /// process can be suspended before its next scheduled flush, so an upload is flushed at once.
-    static func refreshNotificationPermissionOnPushWake(then next: @escaping () -> Void) {
-        let isForeground = UIApplication.shared.applicationState == .active
-        refreshNotificationPermissionReportingUpload { uploaded in
-            if uploaded, !isForeground {
-                analytics.flush()
-            }
-            next()
-        }
     }
     #else
     static func configureForegroundHeartbeat() {}

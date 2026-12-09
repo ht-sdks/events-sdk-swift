@@ -5,7 +5,7 @@ import UserNotifications
 
 /// The OS notification permission stamped on `registered` and `disabled` push token events. This
 /// file is the only place that defines the wire values and maps the OS state to them.
-enum OsNotificationPermission: String, CaseIterable {
+enum OsNotificationPermission: String, CaseIterable, Sendable {
     case authorized
     case provisional
     case ephemeral
@@ -36,16 +36,18 @@ extension OsNotificationPermission {
 }
 #endif
 
-protocol NotificationPermissionReading {
-    func read(completion: @escaping (OsNotificationPermission?) -> Void)
+/// May complete on any queue; `HightouchPush` moves the result to the main queue.
+protocol NotificationPermissionReading: Sendable {
+    func read(completion: @escaping @Sendable (OsNotificationPermission?) -> Void)
 }
 
 /// Reads `UNNotificationSettings.authorizationStatus` and completes on the main queue. Completes
-/// with `nil` at once on platforms without notification permission, and outside an app bundle.
+/// with `nil` at once on platforms without notification permission, and outside an app or app
+/// extension bundle.
 struct SystemNotificationPermissionReader: NotificationPermissionReading {
-    func read(completion: @escaping (OsNotificationPermission?) -> Void) {
+    func read(completion: @escaping @Sendable (OsNotificationPermission?) -> Void) {
         #if os(iOS) || targetEnvironment(macCatalyst)
-        guard Self.isRunningInAppBundle else {
+        guard Self.isAppOrAppExtensionBundle else {
             completion(nil)
             return
         }
@@ -61,8 +63,8 @@ struct SystemNotificationPermissionReader: NotificationPermissionReading {
     #if os(iOS) || targetEnvironment(macCatalyst)
     /// `UNUserNotificationCenter.current()` raises an Objective-C exception, which Swift cannot
     /// catch, when the main bundle is not an app or app extension, as in an SPM test runner.
-    private static var isRunningInAppBundle: Bool {
-        ["app", "appex"].contains(Bundle.main.bundleURL.pathExtension)
+    private static var isAppOrAppExtensionBundle: Bool {
+        ["app", "appex"].contains(Bundle.main.bundleURL.pathExtension.lowercased())
     }
     #endif
 }
