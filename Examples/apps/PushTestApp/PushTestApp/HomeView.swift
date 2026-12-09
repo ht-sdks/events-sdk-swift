@@ -18,9 +18,6 @@ struct HomeView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     Text("Logged in as: \(HightouchPush.userId ?? "unknown")")
-                    Text("Anonymous ID: \(HightouchPush.anonymousId)")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
 
                     NavigationLink("Push data log") {
                         SilentPushLogView()
@@ -185,25 +182,25 @@ struct DataCollectionPanel: View {
             statusRow("Push Permission", value: pushPermission, identifier: "status.pushPermission")
             statusRow("APNs Token", value: apnsTokenDescription, identifier: "status.apnsToken")
 
-            HStack {
-                Button {
-                    setDataCollectionEnabled(false)
-                } label: {
-                    Text("Stop Data Collection")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("dataCollection.stopButton")
+            Divider()
 
-                Button {
-                    setDataCollectionEnabled(true)
-                } label: {
-                    Text("Start Data Collection")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("dataCollection.startButton")
+            Button {
+                setDataCollectionEnabled(false)
+            } label: {
+                Text("Stop Data Collection")
+                    .frame(maxWidth: .infinity)
             }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("dataCollection.stopButton")
+
+            Button {
+                setDataCollectionEnabled(true)
+            } label: {
+                Text("Start Data Collection")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("dataCollection.startButton")
 
             Button(role: .destructive) {
                 wipeData()
