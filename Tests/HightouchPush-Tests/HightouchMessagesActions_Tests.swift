@@ -120,6 +120,7 @@ final class HightouchMessagesActions_Tests: XCTestCase {
         HightouchMessages.trackClick(messageId: "msg-1")
         HightouchMessages.trackClick(messageId: "msg-1", identifier: "left-button")
         HightouchMessages.trackDismissed(messageId: "msg-1")
+        HightouchMessages.trackConsumed(messageId: "msg-1")
 
         XCTAssertEqual(engagementEvents().count, 0, "no engagement event should fire while the guard treats push as uninitialized")
     }
@@ -211,6 +212,60 @@ final class HightouchMessagesActionsMessageContext_Tests: XCTestCase {
         XCTAssertEqual(props?["campaignId"] as? String, "camp-1")
         XCTAssertEqual(props?["campaignRunId"] as? String, "run-1")
         XCTAssertEqual(props?["message_id"] as? String, "msg-ctx-1")
+    }
+
+    func testConsumedEventCarriesMessageContextAlthoughItDeletesTheMessage() throws {
+        let url = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let owner = MessageOwner(kind: .userId, id: "owner-\(name)")
+        try seed(try contextMessage(id: "msg-ctx-2"), owner: owner, at: url)
+        initialize(storeAt: url, owner: owner)
+
+        HightouchMessages.trackConsumed(messageId: "msg-ctx-2")
+
+        let props = engagementEvents().first?.properties?.dictionaryValue
+        XCTAssertEqual(props?["provider_event_type"] as? String, CepEventTracking.messageConsumed)
+        XCTAssertEqual(props?["channel_type"] as? String, "in_app")
+        XCTAssertEqual(props?["message_id"] as? String, "msg-ctx-2")
+        XCTAssertNil(props?["action"])
+        XCTAssertEqual(props?["executionId"] as? String, "exec-1")
+        XCTAssertEqual(props?["campaignRunId"] as? String, "run-1")
+    }
+
+    func testRepeatTrackConsumedSendsOneEventAndRemovesOnce() throws {
+        let url = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let owner = MessageOwner(kind: .userId, id: "owner-\(name)")
+        try seed(try contextMessage(id: "msg-ctx-3"), owner: owner, at: url)
+        initialize(storeAt: url, owner: owner)
+
+        let first = expectation(description: "first")
+        let second = expectation(description: "second")
+        var results: [Bool] = []
+        HightouchMessages.trackConsumed(messageId: "msg-ctx-3") { results.append($0); first.fulfill() }
+        HightouchMessages.trackConsumed(messageId: "msg-ctx-3") { results.append($0); second.fulfill() }
+        wait(for: [first, second], timeout: 5)
+
+        XCTAssertEqual(engagementEvents().count, 1, "a double tap must not count a second consumption")
+        XCTAssertEqual(results.filter { $0 }.count, 1, "only one call removes the row")
+        XCTAssertNil(HightouchMessages.message(withId: "msg-ctx-3"))
+    }
+
+    func testTrackConsumedForAnUncachedMessageSendsNothing() throws {
+        let url = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let owner = MessageOwner(kind: .userId, id: "owner-\(name)")
+        try seed(try contextMessage(id: "msg-ctx-4"), owner: owner, at: url)
+        initialize(storeAt: url, owner: owner)
+
+        let done = expectation(description: "consumed")
+        var removed: Bool?
+        HightouchMessages.trackConsumed(messageId: "not-cached") { removed = $0; done.fulfill() }
+        wait(for: [done], timeout: 5)
+
+        XCTAssertEqual(removed, false)
+        XCTAssertEqual(engagementEvents().count, 0, "an event with no campaign context can't be attributed")
+        XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), [])
     }
 
     func testMissingMessageContextYieldsEmptyBagNotACrash() throws {

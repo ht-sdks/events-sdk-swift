@@ -176,6 +176,7 @@ final class HightouchPush_Tests: XCTestCase {
         XCTAssertEqual(CepEventTracking.messageDisplayed, "displayed")
         XCTAssertEqual(CepEventTracking.messageClicked, "clicked")
         XCTAssertEqual(CepEventTracking.messageDismissed, "dismissed")
+        XCTAssertEqual(CepEventTracking.messageConsumed, "consumed")
     }
 
     // MARK: - HightouchPush.isSchemeAllowed
