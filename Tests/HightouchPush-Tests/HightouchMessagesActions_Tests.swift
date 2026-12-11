@@ -112,6 +112,37 @@ final class HightouchMessagesActions_Tests: XCTestCase {
         XCTAssertNil(props?["action"])
     }
 
+    // MARK: - attribution_id
+
+    func testEventsOmitAttributionIdWhenNoneIsKnown() {
+        initializePush()
+
+        HightouchMessages.trackImpression(messageId: "msg-1")
+        HightouchMessages.trackClick(messageId: "msg-1")
+        HightouchMessages.trackDismissed(messageId: "msg-1")
+
+        let events = engagementEvents()
+        XCTAssertEqual(events.count, 3)
+        for event in events {
+            let props = event.properties?.dictionaryValue
+            XCTAssertNil(props?["attribution_id"])
+            XCTAssertNil(props?["attributionId"])
+        }
+    }
+
+    func testExplicitAttributionIdIsSentWithoutACachedMessage() {
+        initializePush()
+
+        HightouchMessages.trackImpression(messageId: "msg-1", attributionId: "attr-impression")
+        HightouchMessages.trackClick(messageId: "msg-1", identifier: "cta", attributionId: "attr-click")
+        HightouchMessages.trackDismissed(messageId: "msg-1", attributionId: "attr-dismiss")
+
+        XCTAssertEqual(
+            engagementEvents().map { $0.properties?.dictionaryValue?["attribution_id"] as? String },
+            ["attr-impression", "attr-click", "attr-dismiss"]
+        )
+    }
+
     func testTrackingSkipsWithoutCrashingWhilePushIsTreatedAsUninitialized() {
         initializePush()
         HightouchMessages.isPushInitializedOverrideForTesting = false
@@ -225,6 +256,71 @@ final class HightouchMessagesActionsMessageContext_Tests: XCTestCase {
         let event = engagementEvents().first
         XCTAssertNotNil(event, "the click must still be recorded even with no messageContext bag to attach")
         XCTAssertEqual(event?.properties?.dictionaryValue?["message_id"] as? String, "msg-no-ctx")
+    }
+
+    private func attributedMessage(id: String, attributionId: String) throws -> HightouchMessage {
+        try HightouchMessage(raw: try JSON([
+            "messageId": id,
+            "attributionId": attributionId,
+            "messageContext": [
+                "executionId": "exec-1",
+                "attributionId": "stale-context-value",
+            ],
+        ]))
+    }
+
+    func testEngagementEventsCarryTheCachedAttributionIdExactlyOnce() throws {
+        let url = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let owner = MessageOwner(kind: .userId, id: "owner-\(name)")
+        try seed(try attributedMessage(id: "msg-attr", attributionId: "attr-1"), owner: owner, at: url)
+        initialize(storeAt: url, owner: owner)
+
+        let removed = expectation(forNotification: .hightouchMessagesDidChange, object: nil) { note in
+            let change = note.userInfo?[HightouchMessages.changeUserInfoKey] as? HightouchMessagesChange
+            return change?.removedIds == ["msg-attr"]
+        }
+        HightouchMessages.trackImpression(messageId: "msg-attr")
+        HightouchMessages.trackClick(messageId: "msg-attr", identifier: "cta")
+        HightouchMessages.trackDismissed(messageId: "msg-attr")
+        wait(for: [removed], timeout: 5)
+
+        let events = engagementEvents()
+        XCTAssertEqual(events.count, 3)
+        for event in events {
+            let props = event.properties?.dictionaryValue
+            XCTAssertEqual(props?["attribution_id"] as? String, "attr-1")
+            XCTAssertNil(props?["attributionId"], "the id must not also be echoed from messageContext")
+            XCTAssertEqual(props?["executionId"] as? String, "exec-1")
+        }
+    }
+
+    func testExplicitAttributionIdOverridesTheCachedOne() throws {
+        let url = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let owner = MessageOwner(kind: .userId, id: "owner-\(name)")
+        try seed(try attributedMessage(id: "msg-attr", attributionId: "attr-1"), owner: owner, at: url)
+        initialize(storeAt: url, owner: owner)
+
+        HightouchMessages.trackClick(messageId: "msg-attr", attributionId: "attr-override")
+
+        let props = engagementEvents().first?.properties?.dictionaryValue
+        XCTAssertEqual(props?["attribution_id"] as? String, "attr-override")
+        XCTAssertNil(props?["attributionId"])
+    }
+
+    func testCachedMessageWithoutAttributionIdOmitsIt() throws {
+        let url = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let owner = MessageOwner(kind: .userId, id: "owner-\(name)")
+        try seed(try contextMessage(id: "msg-no-attr"), owner: owner, at: url)
+        initialize(storeAt: url, owner: owner)
+
+        HightouchMessages.trackImpression(messageId: "msg-no-attr")
+
+        let props = engagementEvents().first?.properties?.dictionaryValue
+        XCTAssertEqual(props?["message_id"] as? String, "msg-no-attr")
+        XCTAssertNil(props?["attribution_id"])
     }
 
     func testTrackingAfterAReadStillCarriesMessageContext() throws {

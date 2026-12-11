@@ -6,6 +6,9 @@ import Hightouch
 public struct HightouchMessage: Equatable {
     public let messageId: String
     public let messageType: String?
+    /// Identifies this delivery. Engagement events carry it as `attribution_id`. nil for messages
+    /// the server sent without one.
+    public let attributionId: String?
     public let campaignId: String?
     public let createdAt: Date?
     /// nil means the message never expires.
@@ -51,6 +54,7 @@ public struct HightouchMessage: Equatable {
 
         self.messageId = messageId
         self.messageType = raw["messageType"]?.stringValue
+        self.attributionId = raw["attributionId"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         self.campaignId = raw["campaignId"]?.stringValue
         self.createdAt = MessagesISO8601.date(from: raw["createdAt"])
         self.expiresAt = MessagesISO8601.date(from: raw["expiresAt"])
@@ -67,6 +71,7 @@ public struct HightouchMessage: Equatable {
     public init(
         messageId: String,
         messageType: String? = nil,
+        attributionId: String? = nil,
         campaignId: String? = nil,
         createdAt: Date? = nil,
         expiresAt: Date? = nil,
@@ -81,6 +86,7 @@ public struct HightouchMessage: Equatable {
     ) {
         self.messageId = messageId
         self.messageType = messageType
+        self.attributionId = attributionId
         self.campaignId = campaignId
         self.createdAt = createdAt
         self.expiresAt = expiresAt
