@@ -31,6 +31,27 @@ your app's privacy report.
 Data you pass in yourself, such as email, name, or phone number in `identify` traits or `track`
 properties, is specific to your app. Declare those data types in your app's own privacy manifest.
 
+### Push notification permission
+
+`HightouchPush` reports whether the user lets your app show notifications, so Hightouch can skip
+visible pushes to devices that cannot show them. Every `registered` and `disabled` push token
+event carries `os_notification_permission`, which mirrors `UNAuthorizationStatus`: `authorized`,
+`provisional`, `ephemeral`, `denied` or `not_determined`. Silent pushes are sent regardless.
+
+The SDK reads the permission on `initialize`, whenever the app becomes active (which includes the
+moment the system permission alert closes), and when a silent push reaches
+`HightouchAppIntegration.application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`.
+A change is sent straight away, without waiting for the token heartbeat.
+
+To report the user's answer as soon as your own permission request returns, call
+`refreshNotificationPermission()`:
+
+```swift
+UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { _, _ in
+    HightouchPush.refreshNotificationPermission()
+}
+```
+
 ## Example
 
 For example, in a lifecycle method such as `didFinishLaunchingWithOptions` in iOS:

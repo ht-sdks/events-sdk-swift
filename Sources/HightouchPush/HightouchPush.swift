@@ -10,6 +10,10 @@ public final class HightouchPush {
 
     private static let apnsTokenKey = "com.hightouch.push.apnsToken"
     private static let lastTokenUploadAtKey = "com.hightouch.push.lastTokenUploadAt"
+    private static let osNotificationPermissionKey = "com.hightouch.push.osNotificationPermission"
+    private static let lastReportedOsNotificationPermissionKey = "com.hightouch.push.lastReportedOsNotificationPermission"
+
+    static var notificationPermissionReader: NotificationPermissionReading = SystemNotificationPermissionReader()
 
     // NOTE: Thread safety — these static vars are not synchronized. In practice, identify(),
     // logout(), and register() are called from single callsites (login button, logout button,
@@ -143,6 +147,14 @@ public final class HightouchPush {
         }
         configureBadgeFeatures(config: config)
         configureForegroundHeartbeat()
+        // An app initialized once already active gets no didBecomeActive this session, so it
+        // reports a change now. Otherwise only warm the cache for the APNs callback, which stamps
+        // it synchronously; didBecomeActive or the push wake registers.
+        if applicationIsActive() {
+            refreshNotificationPermission()
+        } else {
+            warmNotificationPermissionCache()
+        }
         if let messagesConfig = config.messages {
             HightouchMessages.initialize(analytics: analytics, config: messagesConfig)
         }
@@ -168,11 +180,19 @@ extension HightouchPush {
     /// 1. Stores the token and calls analytics.setDeviceToken(_:) on every call, so events stay
     ///    tagged via context.device.token.
     /// 2. Fires track("CEP Push Token Events") "registered" — deduped, since iOS re-fires this per
-    ///    launch: only when the token changed or the heartbeat interval elapsed (see
-    ///    `shouldUploadToken`). `identify(...)` bypasses the dedup so a login always re-associates.
+    ///    launch: only when the token changed, the OS notification permission changed since the
+    ///    last upload, or the heartbeat interval elapsed (see `shouldUploadToken`).
+    ///    `identify(...)` bypasses the dedup so a login always re-associates. The event carries the
+    ///    last permission read from the OS as `os_notification_permission`.
     /// 3. After that login re-association, flushes it and syncs messages for the new user, whose
     ///    inbox the gateway can't serve until the token is linked.
     public static func register(token: Data) {
+        performRegister(token: token)
+    }
+
+    /// `register(token:)`, returning whether it tracked a "registered" event.
+    @discardableResult
+    static func performRegister(token: Data) -> Bool {
         let previousToken = _apnsToken
         let hexToken = hexEncode(token)
 
@@ -188,42 +208,155 @@ extension HightouchPush {
         let forceUpload = _forceUploadNextRegister
         _forceUploadNextRegister = false
 
+        let permission = cachedNotificationPermission
+        let lastReportedPermission = UserDefaults.standard.string(forKey: lastReportedOsNotificationPermissionKey)
         let now = Date().timeIntervalSince1970
         let lastUploadedAt = UserDefaults.standard.double(forKey: lastTokenUploadAtKey)
         let shouldUpload = forceUpload || shouldUploadToken(
             tokenChanged: previousToken != token,
+            permissionChanged: permission.map { $0.rawValue != lastReportedPermission } ?? false,
             lastUploadedAt: lastUploadedAt,
             now: now,
             interval: tokenUploadInterval
         )
-        guard shouldUpload else { return }
+        guard shouldUpload else { return false }
         // The event would be dropped, so don't record an upload. Turning collection on registers
         // the token again.
-        guard analytics.enabled, analytics.dataCollectionEnabled else { return }
+        guard analytics.enabled, analytics.dataCollectionEnabled else { return false }
 
         UserDefaults.standard.set(now, forKey: lastTokenUploadAtKey)
-        CepEventTracking.track(name: CepEventTracking.pushTokenEvents, properties: [
+        var properties: [String: Any] = [
             "provider_event_type": CepEventTracking.tokenRegistered,
             "token": hexToken,
             "platform": "ios",
-        ])
+        ]
+        if let permission {
+            properties[OsNotificationPermission.property] = permission.rawValue
+        }
+        CepEventTracking.track(name: CepEventTracking.pushTokenEvents, properties: properties)
+        // A registered event without the property clears the stored value, so the next value read
+        // must count as a change.
+        storeNotificationPermission(permission, forKey: lastReportedOsNotificationPermissionKey)
 
         if forceUpload {
             analytics.flush()
             HightouchMessages.identityDidChange()
         }
+        return true
     }
 
-    /// Re-upload when the token changed since the last upload, or the heartbeat interval has
-    /// elapsed. A `lastUploadedAt` of `0` (never uploaded) always uploads, since a real epoch `now`
-    /// dwarfs the interval.
+    /// Re-upload when the token or the OS notification permission changed since the last upload,
+    /// or the heartbeat interval has elapsed. A `lastUploadedAt` of `0` (never uploaded) always
+    /// uploads, since a real epoch `now` dwarfs the interval.
     static func shouldUploadToken(
         tokenChanged: Bool,
+        permissionChanged: Bool,
         lastUploadedAt: TimeInterval,
         now: TimeInterval,
         interval: TimeInterval
     ) -> Bool {
-        return tokenChanged || (now - lastUploadedAt) >= interval
+        return tokenChanged || permissionChanged || (now - lastUploadedAt) >= interval
+    }
+}
+
+extension HightouchPush {
+
+    /// The last OS notification permission read, persisted so the paths that cannot wait for an
+    /// asynchronous read (the APNs callback, `logout`) can still stamp it.
+    static var cachedNotificationPermission: OsNotificationPermission? {
+        UserDefaults.standard.string(forKey: osNotificationPermissionKey)
+            .flatMap(OsNotificationPermission.init(rawValue:))
+    }
+
+    private static func storeNotificationPermission(_ permission: OsNotificationPermission?, forKey key: String) {
+        if let permission {
+            UserDefaults.standard.set(permission.rawValue, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    /// Whether the app is in the foreground. `false` off iOS, and off the main thread, where UIKit
+    /// state must not be read. A test seam.
+    static var applicationIsActive: () -> Bool = {
+        #if os(iOS) || targetEnvironment(macCatalyst)
+        Thread.isMainThread && UIApplication.shared.applicationState == .active
+        #else
+        false
+        #endif
+    }
+
+    /// The SDK state is not synchronized and is otherwise touched on the main thread only.
+    private static func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async { work() }
+        }
+    }
+
+    private static func warmNotificationPermissionCache() {
+        notificationPermissionReader.read { permission in
+            onMain { storeNotificationPermission(permission, forKey: osNotificationPermissionKey) }
+        }
+    }
+
+    /// Read the OS notification permission and, if it changed since the last "registered" event,
+    /// send one now with the new value.
+    ///
+    /// The SDK already does this whenever the app becomes active, which includes the moment the
+    /// system permission alert closes, and when a silent push wakes the app. Call it right after
+    /// your own permission request returns to report the answer without waiting for that.
+    ///
+    /// Safe to call from any thread, such as the completion handler of
+    /// `UNUserNotificationCenter.requestAuthorization`. Does nothing before `initialize()`. Until
+    /// an APNs token has been registered it only stores the value, which the first "registered"
+    /// event then carries. `completion` runs on the main queue once the read and any upload are
+    /// done.
+    public static func refreshNotificationPermission(completion: (() -> Void)? = nil) {
+        refreshNotificationPermissionReportingUpload { _ in completion?() }
+    }
+
+    /// `refreshNotificationPermission`, reporting whether it tracked a "registered" event.
+    /// `isInitialized` is a test seam.
+    static func refreshNotificationPermissionReportingUpload(
+        isInitialized: @escaping @autoclosure () -> Bool = HightouchPush.isInitialized,
+        completion: @escaping (_ uploaded: Bool) -> Void
+    ) {
+        onMain {
+            guard isInitialized() else {
+                completion(false)
+                return
+            }
+            notificationPermissionReader.read { permission in
+                onMain {
+                    storeNotificationPermission(permission, forKey: osNotificationPermissionKey)
+                    let uploaded = _apnsToken.map { performRegister(token: $0) } ?? false
+                    completion(uploaded)
+                }
+            }
+        }
+    }
+
+    /// Re-check the permission when a silent push wakes the app, then run `next`. iOS gives the app
+    /// no code path for a visible push, so this is the only receive-time check.
+    ///
+    /// A backgrounded process can be suspended before its next scheduled flush, so an upload is
+    /// flushed at once unless `flushUpload` is false: a push that flushes once handled carries the
+    /// upload with it, and flushing now as well would make that later flush a no-op, because
+    /// `SegmentDestination` skips a flush while an upload is in flight.
+    static func refreshNotificationPermissionOnPushWake(flushUpload: Bool, then next: @escaping () -> Void) {
+        let isForeground = applicationIsActive()
+        refreshNotificationPermissionReportingUpload { uploaded in
+            if uploaded, flushUpload, !isForeground {
+                analytics.flush()
+            }
+            next()
+        }
+    }
+
+    static func resetForcedUploadForTesting() {
+        _forceUploadNextRegister = false
     }
 }
 
@@ -324,7 +457,8 @@ extension HightouchPush {
     /// Log out the current user.
     ///
     /// 1. Fires track("CEP Push Token Events") with provider_event_type "disabled" so the
-    ///    token is disassociated from the current user.
+    ///    token is disassociated from the current user. It carries the last OS notification
+    ///    permission read as `os_notification_permission`.
     /// 2. Calls analytics.reset(), which clears userId and generates a new anonymousId.
     ///
     /// Called both explicitly by the developer and internally by identify() on user-switch.
@@ -332,12 +466,15 @@ extension HightouchPush {
         guard _currentUserId != nil else { return }
 
         if let token = _apnsToken {
-            let hexToken = hexEncode(token)
-            CepEventTracking.track(name: CepEventTracking.pushTokenEvents, properties: [
+            var properties: [String: Any] = [
                 "provider_event_type": CepEventTracking.tokenDisabled,
-                "token": hexToken,
+                "token": hexEncode(token),
                 "userId": _currentUserId as Any,
-            ])
+            ]
+            if let permission = cachedNotificationPermission {
+                properties[OsNotificationPermission.property] = permission.rawValue
+            }
+            CepEventTracking.track(name: CepEventTracking.pushTokenEvents, properties: properties)
         }
 
         resetLocalUser()
@@ -416,6 +553,7 @@ extension HightouchPush {
         sendDeletion()
         resetLocalUser()
         UserDefaults.standard.removeObject(forKey: lastTokenUploadAtKey)
+        UserDefaults.standard.removeObject(forKey: lastReportedOsNotificationPermissionKey)
     }
 
     private static func sendDeletion() {
@@ -449,8 +587,10 @@ extension HightouchPush {
     }
 
     /// Observe app-foreground so the heartbeat also fires when a long-lived process returns to the
-    /// foreground past the TTL, not only on launch. Still gated by `register`'s dedup, so
-    /// foregrounds within the interval are no-ops. Registered once from initialize(); idempotent.
+    /// foreground past the TTL, not only on launch, and so a permission change is reported,
+    /// including the answer to the system permission alert, which posts didBecomeActive as it
+    /// closes. Still gated by `register`'s dedup, so foregrounds within the interval with no
+    /// change are no-ops. Registered once from initialize(); idempotent.
     static func configureForegroundHeartbeat() {
         guard foregroundHeartbeatObserverToken == nil else { return }
         foregroundHeartbeatObserverToken = NotificationCenter.default.addObserver(
@@ -462,11 +602,11 @@ extension HightouchPush {
         }
     }
 
-    /// Re-affirm the cached APNs token through the dedup gate on foreground. A no-op until a token
-    /// has been delivered — the OS `didRegister` callback handles the first upload.
+    /// Re-read the permission, then re-affirm the cached APNs token through the dedup gate, so a
+    /// foreground makes one upload decision. Uploads nothing until a token has been delivered —
+    /// the OS `didRegister` callback handles the first upload.
     static func handleForegroundHeartbeat() {
-        guard let token = _apnsToken else { return }
-        register(token: token)
+        refreshNotificationPermission()
     }
     #else
     static func configureForegroundHeartbeat() {}
