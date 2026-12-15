@@ -222,7 +222,7 @@ final class MessagesReadAndDismiss_Tests: XCTestCase {
         let store = try seed([try makeHomeMessage(id: "m1")], owner: owner, at: url)
         initializeFacade(at: url, userId: "alice")
 
-        HightouchMessages.removeDismissed(messageId: "m1")
+        HightouchMessages.removeDismissed(messageId: "m1") {}
         settle()
         XCTAssertEqual(HightouchMessages.dismissedIds(owner: owner), ["m1"])
 
@@ -293,8 +293,8 @@ final class MessagesReadAndDismiss_Tests: XCTestCase {
         let log = MessageDismissalLog(defaults: defaults)
         let owner = MessageOwner(kind: .userId, id: "alice")
 
-        log.record(messageIds: ["a", "b"], owner: owner)
-        log.record(messageIds: ["b", "c"], owner: owner)
+        XCTAssertEqual(log.record(messageIds: ["a", "b"], owner: owner), ["a", "b"])
+        XCTAssertEqual(log.record(messageIds: ["b", "c"], owner: owner), ["c"], "only new ids are reported")
 
         XCTAssertEqual(log.dismissedIds(owner: owner), ["a", "b", "c"], "no duplicate, order preserved")
     }
@@ -344,8 +344,6 @@ final class MessagesReadAndDismiss_Tests: XCTestCase {
 
         XCTAssertEqual(MessageConsumptionLog().pendingIds(owner: owner), [], "suppression must be forgotten too")
     }
-
-    // MARK: - MessageConsumptionLog
 
     func testConsumptionRecordRefusesAPendingId() {
         let defaults = UserDefaults(suiteName: "consume-record-\(UUID().uuidString)")!

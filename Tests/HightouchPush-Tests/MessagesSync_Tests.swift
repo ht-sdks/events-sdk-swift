@@ -481,8 +481,6 @@ final class MessagesSync_Tests: XCTestCase {
         XCTAssertEqual(store.messages(matching: HightouchMessageQuery(), owner: owner).map { $0.messageId }, ["m1"])
     }
 
-    // MARK: - Consumed messages
-
     func testASyncThatStillReturnsAConsumedMessageDoesNotReinsertIt() throws {
         let store = try makeStore()
         let analytics = makeAnalytics(writeKey: "\(name)-consumed-returned")

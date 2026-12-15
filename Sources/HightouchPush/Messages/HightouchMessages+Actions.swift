@@ -21,17 +21,15 @@ public extension HightouchMessages {
     /// Records that the user dismissed a message, then removes it from local storage. A later sync
     /// won't bring it back.
     static func trackDismissed(messageId: String) {
-        trackLifecycleEvent(providerEventType: CepEventTracking.messageDismissed, messageId: messageId)
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
-        removeDismissed(messageId: messageId)
+        removeDismissed(messageId: messageId) {
+            trackLifecycleEvent(providerEventType: CepEventTracking.messageDismissed, messageId: messageId)
+        }
+        #else
+        trackLifecycleEvent(providerEventType: CepEventTracking.messageDismissed, messageId: messageId)
         #endif
     }
 
-    /// Records that the user acted on a message, such as redeeming its offer, then removes it from
-    /// local storage. Syncs won't bring it back while the server still returns it, but unlike a
-    /// dismissal, a later send can deliver the same message again. Does nothing if the message
-    /// isn't cached or was already consumed. `completion` runs on the main queue once the row is
-    /// gone, with whether a row was removed.
     static func trackConsumed(messageId: String, completion: ((Bool) -> Void)? = nil) {
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
         removeConsumed(messageId: messageId, completion: completion) {

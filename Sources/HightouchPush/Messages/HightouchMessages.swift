@@ -208,10 +208,11 @@ public final class HightouchMessages {
     #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
     // Records before deleting: the delete is asynchronous, and the record is what stops a racing
     // sync from re-inserting the row.
-    static func removeDismissed(messageId: String) {
-        guard let (store, owner) = currentStoreAndOwner() else { return }
-        guard store.message(withId: messageId, owner: owner) != nil else { return }
-        MessageDismissalLog().record(messageIds: [messageId], owner: owner)
+    static func removeDismissed(messageId: String, track: () -> Void) {
+        guard let (store, owner) = currentStoreAndOwner(),
+              store.message(withId: messageId, owner: owner) != nil,
+              !MessageDismissalLog().record(messageIds: [messageId], owner: owner).isEmpty else { return }
+        track()
         store.delete(messageId: messageId, owner: owner) { removed in
             if removed > 0 {
                 notifyChange(HightouchMessagesChange(insertedIds: [], updatedIds: [], removedIds: [messageId]))
@@ -223,9 +224,6 @@ public final class HightouchMessages {
         Set(MessageDismissalLog().dismissedIds(owner: owner))
     }
 
-    /// Records before deleting, as `removeDismissed` does. `track` runs before the delete is
-    /// enqueued, so the event still reads the message's context, and not at all for a message that
-    /// isn't cached or was already consumed, so a double tap sends one event.
     static func removeConsumed(messageId: String, completion: ((Bool) -> Void)?, track: () -> Void) {
         guard let (store, owner) = currentStoreAndOwner(),
               store.message(withId: messageId, owner: owner) != nil,
@@ -242,8 +240,6 @@ public final class HightouchMessages {
         }
     }
 
-    /// Ids a sync must not re-insert. `returnedIds` must be the response's full set when
-    /// `prunesConsumed` is true: a consumed id the server stopped returning is forgotten.
     static func suppressedIds(owner: MessageOwner, returnedIds: Set<String>, prunesConsumed: Bool) -> Set<String> {
         let consumed = MessageConsumptionLog()
         if prunesConsumed {
