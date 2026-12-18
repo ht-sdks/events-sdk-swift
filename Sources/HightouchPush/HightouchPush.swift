@@ -14,6 +14,8 @@ public final class HightouchPush {
     private static let lastReportedOsNotificationPermissionKey = "com.hightouch.push.lastReportedOsNotificationPermission"
 
     static var notificationPermissionReader: NotificationPermissionReading = SystemNotificationPermissionReader()
+    private static var permissionReadID = 0
+    private static var lastAppliedPermissionReadID = 0
 
     // NOTE: Thread safety — these static vars are not synchronized. In practice, identify(),
     // logout(), and register() are called from single callsites (login button, logout button,
@@ -147,14 +149,8 @@ public final class HightouchPush {
         }
         configureBadgeFeatures(config: config)
         configureForegroundHeartbeat()
-        // An app initialized once already active gets no didBecomeActive this session, so it
-        // reports a change now. Otherwise only warm the cache for the APNs callback, which stamps
-        // it synchronously; didBecomeActive or the push wake registers.
-        if applicationIsActive() {
-            refreshNotificationPermission()
-        } else {
-            warmNotificationPermissionCache()
-        }
+        // Late initialization misses the current session's didBecomeActive notification.
+        refreshNotificationPermissionReportingUpload(reportChanges: applicationIsActive()) { _ in }
         if let messagesConfig = config.messages {
             HightouchMessages.initialize(analytics: analytics, config: messagesConfig)
         }
@@ -184,33 +180,32 @@ extension HightouchPush {
     /// 3. After that login re-association, flushes it and syncs messages for the new user, whose
     ///    inbox the gateway can't serve until the token is linked.
     public static func register(token: Data) {
-        performRegister(token: token)
-    }
-
-    /// `register(token:)`, returning whether it tracked a "registered" event.
-    @discardableResult
-    static func performRegister(token: Data) -> Bool {
         let previousToken = _apnsToken
-        let hexToken = hexEncode(token)
-
         _apnsToken = token
         UserDefaults.standard.set(token, forKey: apnsTokenKey)
 
         #if os(iOS) || targetEnvironment(macCatalyst)
         analytics.registeredForRemoteNotifications(deviceToken: token)
         #else
-        analytics.setDeviceToken(hexToken)
+        analytics.setDeviceToken(hexEncode(token))
         #endif
 
         let forceUpload = _forceUploadNextRegister
         _forceUploadNextRegister = false
+        let uploaded = uploadTokenIfNeeded(token, tokenChanged: previousToken != token, forceUpload: forceUpload)
+        if uploaded && forceUpload {
+            analytics.flush()
+            HightouchMessages.identityDidChange()
+        }
+    }
 
+    private static func uploadTokenIfNeeded(_ token: Data, tokenChanged: Bool, forceUpload: Bool = false) -> Bool {
         let permission = cachedNotificationPermission
         let lastReportedPermission = UserDefaults.standard.string(forKey: lastReportedOsNotificationPermissionKey)
         let now = Date().timeIntervalSince1970
         let lastUploadedAt = UserDefaults.standard.double(forKey: lastTokenUploadAtKey)
         let shouldUpload = forceUpload || shouldUploadToken(
-            tokenChanged: previousToken != token,
+            tokenChanged: tokenChanged,
             permissionChanged: permission.map { $0.rawValue != lastReportedPermission } ?? false,
             lastUploadedAt: lastUploadedAt,
             now: now,
@@ -224,7 +219,7 @@ extension HightouchPush {
         UserDefaults.standard.set(now, forKey: lastTokenUploadAtKey)
         var properties: [String: Any] = [
             "provider_event_type": CepEventTracking.tokenRegistered,
-            "token": hexToken,
+            "token": hexEncode(token),
             "platform": "ios",
         ]
         if let permission {
@@ -234,10 +229,6 @@ extension HightouchPush {
         // Storing nil ensures the next known permission counts as a change.
         storeNotificationPermission(permission, forKey: lastReportedOsNotificationPermissionKey)
 
-        if forceUpload {
-            analytics.flush()
-            HightouchMessages.identityDidChange()
-        }
         return true
     }
 
@@ -285,14 +276,8 @@ extension HightouchPush {
         }
     }
 
-    private static func warmNotificationPermissionCache() {
-        notificationPermissionReader.read { permission in
-            onMain { storeNotificationPermission(permission, forKey: osNotificationPermissionKey) }
-        }
-    }
-
-    /// Read the OS notification permission and, if it changed since the last "registered" event,
-    /// send one now with the new value.
+    /// Call after `requestAuthorization` to report a change without waiting for the next
+    /// app activation or silent push.
     ///
     /// Safe to call from any thread. Before `initialize()`, only the completion runs.
     /// Without an APNs token, the SDK caches the permission for the first registration.
@@ -302,6 +287,7 @@ extension HightouchPush {
     }
 
     static func refreshNotificationPermissionReportingUpload(
+        reportChanges: Bool = true,
         isInitialized: @escaping @autoclosure () -> Bool = HightouchPush.isInitialized,
         completion: @escaping (_ uploaded: Bool) -> Void
     ) {
@@ -310,23 +296,41 @@ extension HightouchPush {
                 completion(false)
                 return
             }
+            permissionReadID += 1
+            let readID = permissionReadID
             notificationPermissionReader.read { permission in
                 onMain {
+                    guard readID > lastAppliedPermissionReadID else {
+                        completion(false)
+                        return
+                    }
+                    lastAppliedPermissionReadID = readID
                     storeNotificationPermission(permission, forKey: osNotificationPermissionKey)
-                    let uploaded = _apnsToken.map { performRegister(token: $0) } ?? false
-                    completion(uploaded)
+                    guard reportChanges, let token = _apnsToken else {
+                        completion(false)
+                        return
+                    }
+                    completion(uploadTokenIfNeeded(token, tokenChanged: false))
                 }
             }
         }
     }
 
     static func refreshNotificationPermissionOnPushWake(flushUpload: Bool, then next: @escaping () -> Void) {
-        let isForeground = applicationIsActive()
         refreshNotificationPermissionReportingUpload { uploaded in
-            if uploaded, flushUpload, !isForeground {
-                analytics.flush()
+            let finish = {
+                // SegmentDestination skips overlapping flushes, so command pushes flush both events together.
+                if uploaded, flushUpload, !applicationIsActive() {
+                    analytics.flush()
+                }
+                next()
             }
-            next()
+            // Analytics enqueues startup replay on main before initialization returns.
+            if uploaded, analytics.find(pluginType: StartupQueue.self)?.running == false {
+                DispatchQueue.main.async(execute: finish)
+            } else {
+                finish()
+            }
         }
     }
 
