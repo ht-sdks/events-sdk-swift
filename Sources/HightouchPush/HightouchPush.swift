@@ -16,6 +16,7 @@ public final class HightouchPush {
     static var notificationPermissionReader: NotificationPermissionReading = SystemNotificationPermissionReader()
     private static var permissionReadID = 0
     private static var lastAppliedPermissionReadID = 0
+    private static var lastRegistrationReadID = 0
 
     // NOTE: Thread safety — these static vars are not synchronized. In practice, identify(),
     // logout(), and register() are called from single callsites (login button, logout button,
@@ -298,19 +299,18 @@ extension HightouchPush {
             }
             permissionReadID += 1
             let readID = permissionReadID
+            let registrationAtStart = lastRegistrationReadID
             notificationPermissionReader.read { permission in
                 onMain {
-                    guard readID > lastAppliedPermissionReadID else {
-                        completion(false)
-                        return
+                    if readID > lastAppliedPermissionReadID {
+                        lastAppliedPermissionReadID = readID
+                        storeNotificationPermission(permission, forKey: osNotificationPermissionKey)
+                        if reportChanges, let token = _apnsToken, uploadTokenIfNeeded(token, tokenChanged: false) {
+                            lastRegistrationReadID = readID
+                        }
                     }
-                    lastAppliedPermissionReadID = readID
-                    storeNotificationPermission(permission, forKey: osNotificationPermissionKey)
-                    guard reportChanges, let token = _apnsToken else {
-                        completion(false)
-                        return
-                    }
-                    completion(uploadTokenIfNeeded(token, tokenChanged: false))
+                    // A background wake must also flush a registration queued by an overlapping refresh.
+                    completion(lastRegistrationReadID != registrationAtStart)
                 }
             }
         }

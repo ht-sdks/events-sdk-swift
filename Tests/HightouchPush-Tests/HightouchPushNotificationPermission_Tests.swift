@@ -266,9 +266,12 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
 
     func testLateRefreshCannotUndoANewerPermissionOrBlockPushHandling() {
         HightouchPush.register(token: tokenA)
+        let flushes = attachFlushCounter()
         reader.defersCompletion = true
-        var handled = false
-        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: true) { handled = true }
+        var flushesWhenHandled: [Int] = []
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: true) {
+            flushesWhenHandled.append(flushes.flushCount)
+        }
 
         reader.defersCompletion = false
         reader.permission = .authorized
@@ -276,7 +279,7 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
         reader.permission = .notDetermined
         reader.completePendingReads()
 
-        XCTAssertTrue(handled)
+        XCTAssertEqual(flushesWhenHandled, [1])
         XCTAssertEqual(HightouchPush.cachedNotificationPermission, .authorized)
         XCTAssertEqual(lastReported, "authorized")
         XCTAssertEqual(registrations.compactMap(permission), ["authorized"])
