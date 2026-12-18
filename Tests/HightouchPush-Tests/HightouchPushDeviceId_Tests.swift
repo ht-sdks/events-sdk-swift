@@ -127,7 +127,7 @@ final class HightouchPushDeviceId_Tests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: lastUploadKey)
         HightouchPush.deviceIdStore = try makeStore(at: url)
         HightouchPush.initialize(
-            configuration: Configuration(writeKey: "\(name)-device-id"),
+            configuration: Configuration(writeKey: "\(name)-device-id-\(UUID().uuidString)"),
             config: HightouchPushConfig(appId: "device-id-app")
         )
         let output = OutputReaderPlugin()
