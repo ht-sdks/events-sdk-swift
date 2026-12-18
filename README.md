@@ -33,18 +33,20 @@ properties, is specific to your app. Declare those data types in your app's own 
 
 ### Push notification permission
 
-`HightouchPush` reports whether the user lets your app show notifications, so Hightouch can skip
-visible pushes to devices that cannot show them. Every `registered` and `disabled` push token
-event carries `os_notification_permission`, which mirrors `UNAuthorizationStatus`: `authorized`,
-`provisional`, `ephemeral`, `denied` or `not_determined`. Silent pushes are sent regardless.
+`HightouchPush` includes the last known `os_notification_permission` on `registered` and `disabled`
+push token events. It mirrors `UNAuthorizationStatus`: `authorized`, `provisional`, `ephemeral`,
+`denied` or `not_determined`. If no permission is available yet or the status is unknown, the SDK
+omits the property. This setting doesn't affect silent pushes.
 
-The SDK reads the permission on `initialize`, whenever the app becomes active (which includes the
-moment the system permission alert closes), and when a silent push reaches
-`HightouchAppIntegration.application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`.
-A change is sent straight away, without waiting for the token heartbeat.
+The SDK checks automatically on initialization, when the app becomes active, and when a silent
+push reaches `HightouchAppIntegration.application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`.
+Silent push handling waits up to one second for the check. If it times out, the SDK checks again
+at the next opportunity.
 
-To report the user's answer as soon as your own permission request returns, call
-`refreshNotificationPermission()`:
+With an APNs token and data collection enabled, a permission change queues a `registered` event
+without waiting for the token heartbeat. Foreground updates use the normal analytics batch.
+You don't need to call the SDK after the permission prompt. To check immediately from your
+authorization callback, you can optionally call `refreshNotificationPermission()`:
 
 ```swift
 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { _, _ in
