@@ -465,6 +465,52 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
         XCTAssertEqual(permission(of: registrations.last), "denied")
     }
 
+    func testPushWakeTimeoutContinuesOnceAndIgnoresTheLateRead() {
+        HightouchPush.register(token: tokenA)
+        let flushes = attachFlushCounter()
+        reader.defersCompletion = true
+        let handled = expectation(description: "push handled without waiting for settings")
+        var flushesWhenHandled: [Int] = []
+
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: true, timeout: 0) {
+            flushesWhenHandled.append(flushes.flushCount)
+            handled.fulfill()
+        }
+        reader.defersCompletion = false
+        reader.permission = .authorized
+        HightouchPush.refreshNotificationPermission()
+        wait(for: [handled], timeout: 2)
+
+        reader.permission = .denied
+        reader.completePendingReads()
+
+        XCTAssertEqual(flushesWhenHandled, [1])
+        XCTAssertEqual(flushes.flushCount, 1)
+        XCTAssertEqual(HightouchPush.cachedNotificationPermission, .authorized)
+    }
+
+    func testTimedOutCommandWakeDoesNotReportALatePermission() {
+        HightouchPush.register(token: tokenA)
+        reader.defersCompletion = true
+        let handled = expectation(description: "command handling started")
+        var calls = 0
+        HightouchPush.refreshNotificationPermissionOnPushWake(flushUpload: false, timeout: 0) {
+            calls += 1
+            handled.fulfill()
+        }
+        wait(for: [handled], timeout: 2)
+
+        reader.permission = .denied
+        reader.completePendingReads()
+
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(registrations.count, 1)
+        XCTAssertNil(lastReported)
+        reader.defersCompletion = false
+        HightouchPush.refreshNotificationPermission()
+        XCTAssertEqual(permission(of: registrations.last), "denied")
+    }
+
     func testPushWakeInTheBackgroundFlushesTheUploadBeforeHandlingThePush() {
         HightouchPush.register(token: tokenA)
         let flushes = attachFlushCounter()

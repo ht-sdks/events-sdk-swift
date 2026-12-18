@@ -289,6 +289,7 @@ extension HightouchPush {
 
     static func refreshNotificationPermissionReportingUpload(
         reportChanges: Bool = true,
+        timeout: TimeInterval? = nil,
         isInitialized: @escaping @autoclosure () -> Bool = HightouchPush.isInitialized,
         completion: @escaping (_ uploaded: Bool) -> Void
     ) {
@@ -300,8 +301,20 @@ extension HightouchPush {
             permissionReadID += 1
             let readID = permissionReadID
             let registrationAtStart = lastRegistrationReadID
+            // A background wake must also flush a registration queued by an overlapping refresh.
+            var pending: (() -> Void)? = { completion(lastRegistrationReadID != registrationAtStart) }
+            let takeCompletion = {
+                defer { pending = nil }
+                return pending
+            }
+            if let timeout {
+                DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+                    takeCompletion()?()
+                }
+            }
             notificationPermissionReader.read { permission in
                 onMain {
+                    guard let finish = takeCompletion() else { return }
                     if readID > lastAppliedPermissionReadID {
                         lastAppliedPermissionReadID = readID
                         storeNotificationPermission(permission, forKey: osNotificationPermissionKey)
@@ -309,15 +322,19 @@ extension HightouchPush {
                             lastRegistrationReadID = readID
                         }
                     }
-                    // A background wake must also flush a registration queued by an overlapping refresh.
-                    completion(lastRegistrationReadID != registrationAtStart)
+                    finish()
                 }
             }
         }
     }
 
-    static func refreshNotificationPermissionOnPushWake(flushUpload: Bool, then next: @escaping () -> Void) {
-        refreshNotificationPermissionReportingUpload { uploaded in
+    // Leave room for the command handler's 20-second deadline within iOS's background budget.
+    static func refreshNotificationPermissionOnPushWake(
+        flushUpload: Bool,
+        timeout: TimeInterval = 1,
+        then next: @escaping () -> Void
+    ) {
+        refreshNotificationPermissionReportingUpload(timeout: timeout) { uploaded in
             let finish = {
                 // SegmentDestination skips overlapping flushes, so command pushes flush both events together.
                 if uploaded, flushUpload, !applicationIsActive() {
