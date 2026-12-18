@@ -128,9 +128,36 @@ final class HightouchAppIntegrationCommand_Tests: XCTestCase {
         XCTAssertEqual(captured, .noData)
     }
 
-    // MARK: - The bug this phase fixes
+    private func assertNoDelivery(_ output: OutputReaderPlugin, file: StaticString = #filePath, line: UInt = #line) {
+        let events = output.events.compactMap { $0 as? TrackEvent }
+        XCTAssertFalse(events.contains {
+            $0.properties?["provider_event_type"]?.stringValue == "delivered"
+        }, file: file, line: line)
+    }
 
-    func testCommandPushWithNoCustomDataIsNoLongerDropped() {
+    // MARK: - Inbox sync commands
+
+    func testSyncWithChangesCompletesWithNewDataWithoutTrackingDelivery() {
+        initialize()
+        let output = OutputReaderPlugin()
+        HightouchPush.analytics.add(plugin: output)
+        waitUntilStarted(analytics: HightouchPush.analytics)
+        let completed = expectation(description: "fetch completion")
+
+        HightouchMessagesTrigger.handle(
+            userInfo: hightouchUserInfo(command: ["verb": "syncMessages"]),
+            completionHandler: { result in
+                XCTAssertEqual(result, .newData)
+                completed.fulfill()
+            },
+            sync: { _ in .changed(messageCount: 3) }
+        )
+
+        wait(for: [completed], timeout: 5)
+        assertNoDelivery(output)
+    }
+
+    func testCommandWithoutCustomDataCompletesWithoutTrackingDelivery() {
         initialize()
         let output = OutputReaderPlugin()
         HightouchPush.analytics.add(plugin: output)
@@ -141,11 +168,7 @@ final class HightouchAppIntegrationCommand_Tests: XCTestCase {
 
         XCTAssertEqual(results, [.noData], "there's no user id, so the real sync no-ops")
 
-        let delivered = output.events.compactMap { $0 as? TrackEvent }.filter {
-            $0.event == "CEP Engagement Events" && $0.properties?["provider_event_type"]?.stringValue == "delivered"
-        }
-        XCTAssertEqual(delivered.count, 1, "the command must actually be handled, not dropped")
-        XCTAssertEqual(delivered.first?.properties?["sync_reason"]?.stringValue, "syncMessages")
+        assertNoDelivery(output)
     }
 
     // MARK: - Exactly-once completion
@@ -198,11 +221,7 @@ final class HightouchAppIntegrationCommand_Tests: XCTestCase {
         let drained = expectation(description: "main drained")
         DispatchQueue.main.async { drained.fulfill() }
         wait(for: [drained], timeout: 2)
-        let delivered = output.events.compactMap { $0 as? TrackEvent }.filter {
-            $0.event == "CEP Engagement Events" && $0.properties?["provider_event_type"]?.stringValue == "delivered"
-        }
-        XCTAssertEqual(delivered.count, 1, "delivered is emitted once, by the deadline, ahead of its flush")
-        XCTAssertEqual(delivered.first?.properties?["message_count"]?.intValue, 0)
+        assertNoDelivery(output)
     }
 
     // MARK: - Messages not enabled
@@ -218,16 +237,16 @@ final class HightouchAppIntegrationCommand_Tests: XCTestCase {
 
         XCTAssertEqual(results, [.noData])
         XCTAssertEqual(reported.compactMap { ($0 as? MessagesNotEnabledError)?.verb }, ["syncMessages"])
-        let delivered = output.events.compactMap { $0 as? TrackEvent }.filter {
-            $0.properties?["provider_event_type"]?.stringValue == "delivered"
-        }
-        XCTAssertTrue(delivered.isEmpty, "a command for a feature the app hasn't enabled is not tracked")
+        assertNoDelivery(output)
     }
 
     // MARK: - Sync failure
 
     func testFailedWhenSyncFails() {
         initialize()
+        let output = OutputReaderPlugin()
+        HightouchPush.analytics.add(plugin: output)
+        waitUntilStarted(analytics: HightouchPush.analytics)
 
         let userInfo = hightouchUserInfo(command: ["verb": "syncMessages"])
         let completed = expectation(description: "fetch completion")
@@ -245,6 +264,7 @@ final class HightouchAppIntegrationCommand_Tests: XCTestCase {
 
         wait(for: [completed], timeout: 5)
         XCTAssertEqual(captured, .failed)
+        assertNoDelivery(output)
     }
 
     // MARK: - Not initialized
