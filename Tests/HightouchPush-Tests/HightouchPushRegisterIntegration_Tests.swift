@@ -635,7 +635,7 @@ private final class PushTestThirdPartyDestination: DestinationPlugin {
     }
 }
 
-private final class PushTestRecordingHTTPClient: HTTPClient {
+final class PushTestRecordingHTTPClient: HTTPClient {
     let failUploads: Bool
     var uploadedBatches: [[[String: Any]]] = []
 

@@ -212,6 +212,7 @@ final class HightouchPush_Tests: XCTestCase {
     func testShouldUploadWhenTokenChangedEvenWithinInterval() {
         XCTAssertTrue(HightouchPush.shouldUploadToken(
             tokenChanged: true,
+            permissionChanged: false,
             lastUploadedAt: 1_000,
             now: 1_000,
             interval: interval
@@ -222,7 +223,19 @@ final class HightouchPush_Tests: XCTestCase {
         let now = interval * 10
         XCTAssertFalse(HightouchPush.shouldUploadToken(
             tokenChanged: false,
+            permissionChanged: false,
             lastUploadedAt: now - (interval - 1),
+            now: now,
+            interval: interval
+        ))
+    }
+
+    func testShouldUploadWhenOnlyPermissionChangedWithinInterval() {
+        let now = interval * 10
+        XCTAssertTrue(HightouchPush.shouldUploadToken(
+            tokenChanged: false,
+            permissionChanged: true,
+            lastUploadedAt: now - 1,
             now: now,
             interval: interval
         ))
@@ -232,6 +245,7 @@ final class HightouchPush_Tests: XCTestCase {
         let now = interval * 10
         XCTAssertTrue(HightouchPush.shouldUploadToken(
             tokenChanged: false,
+            permissionChanged: false,
             lastUploadedAt: now - interval,
             now: now,
             interval: interval
@@ -243,6 +257,7 @@ final class HightouchPush_Tests: XCTestCase {
         // dwarfs any interval.
         XCTAssertTrue(HightouchPush.shouldUploadToken(
             tokenChanged: false,
+            permissionChanged: false,
             lastUploadedAt: 0,
             now: Date().timeIntervalSince1970,
             interval: interval
