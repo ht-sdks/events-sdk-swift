@@ -9,9 +9,6 @@ import UIKit
 import UserNotifications
 #endif
 
-/// `os_notification_permission` on push token events, driven through a fake permission reader so no
-/// test touches the real notification centre. The reader completes synchronously unless a test
-/// defers it, as the real one completes later on the main queue.
 final class HightouchPushNotificationPermission_Tests: XCTestCase {
 
     private let apnsKey = "com.hightouch.push.apnsToken"
@@ -650,9 +647,7 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
 /// Mutated by the test on the main thread only, so unchecked.
 private final class FakeNotificationPermissionReader: NotificationPermissionReading, @unchecked Sendable {
     var permission: OsNotificationPermission?
-    /// Holds each completion until `completePendingReads()`, like a real read still in flight.
     var defersCompletion = false
-    /// Completes asynchronously on this queue instead of on the caller's thread.
     var completionQueue: DispatchQueue?
     private(set) var readsOnMainThread: [Bool] = []
     private var pending: [(OsNotificationPermission?) -> Void] = []

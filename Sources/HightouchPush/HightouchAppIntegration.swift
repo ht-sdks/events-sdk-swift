@@ -88,10 +88,7 @@ public enum HightouchAppIntegration {
     /// the OS completion handler is called after the delegate returns — so async work in the
     /// delegate (within the OS's ~30 second background budget) is not truncated. In every other
     /// case (non-Hightouch push, badge-only silent push, no delegate) the handler completes
-    /// immediately with .noData.
-    ///
-    /// Every push first re-reads the OS notification permission and reports a change, so a user
-    /// who turned notifications off without reopening the app is caught by the next silent push.
+    /// with .noData after the permission check.
     public static func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
@@ -102,8 +99,7 @@ public enum HightouchAppIntegration {
         }
     }
 
-    /// Whether handling the push flushes on its own: a command push does once its `delivered`
-    /// event is tracked, provided messages are enabled.
+    // The command handler flushes after tracking `delivered`.
     static func flushesWhenHandled(_ userInfo: [AnyHashable: Any]) -> Bool {
         HTMessageCommand(userInfo) != nil && HightouchMessages.isInitialized
     }

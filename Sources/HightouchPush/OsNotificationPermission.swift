@@ -3,8 +3,6 @@ import Foundation
 import UserNotifications
 #endif
 
-/// The OS notification permission stamped on `registered` and `disabled` push token events. This
-/// file is the only place that defines the wire values and maps the OS state to them.
 enum OsNotificationPermission: String, CaseIterable, Sendable {
     case authorized
     case provisional
@@ -17,8 +15,6 @@ enum OsNotificationPermission: String, CaseIterable, Sendable {
 
 #if os(iOS) || targetEnvironment(macCatalyst)
 extension OsNotificationPermission {
-    /// Maps Apple's status one to one. `nil` for a case this SDK build does not know, so the event
-    /// omits the property rather than guessing.
     init?(_ status: UNAuthorizationStatus) {
         switch status {
         case .authorized: self = .authorized
@@ -36,14 +32,11 @@ extension OsNotificationPermission {
 }
 #endif
 
-/// May complete on any queue; `HightouchPush` moves the result to the main queue.
+/// The completion may run on any queue.
 protocol NotificationPermissionReading: Sendable {
     func read(completion: @escaping @Sendable (OsNotificationPermission?) -> Void)
 }
 
-/// Reads `UNNotificationSettings.authorizationStatus` and completes on the main queue. Completes
-/// with `nil` at once on platforms without notification permission, and outside an app or app
-/// extension bundle.
 struct SystemNotificationPermissionReader: NotificationPermissionReading {
     func read(completion: @escaping @Sendable (OsNotificationPermission?) -> Void) {
         #if os(iOS) || targetEnvironment(macCatalyst)
@@ -61,8 +54,7 @@ struct SystemNotificationPermissionReader: NotificationPermissionReading {
     }
 
     #if os(iOS) || targetEnvironment(macCatalyst)
-    /// `UNUserNotificationCenter.current()` raises an Objective-C exception, which Swift cannot
-    /// catch, when the main bundle is not an app or app extension, as in an SPM test runner.
+    // Outside an app or extension, `current()` raises an Objective-C exception Swift can't catch.
     private static var isAppOrAppExtensionBundle: Bool {
         ["app", "appex"].contains(Bundle.main.bundleURL.pathExtension.lowercased())
     }
