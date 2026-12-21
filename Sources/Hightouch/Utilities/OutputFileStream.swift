@@ -55,8 +55,11 @@ internal class OutputFileStream {
             fileHandle = try FileHandle(forWritingTo: fileURL)
             if #available(iOS 13.4, macOS 10.15.4, tvOS 13.4, *) {
                 _ = try? fileHandle?.seekToEnd()
+            } else if #available(tvOS 13.0, *) {
+                try? fileHandle?.seek(toOffset: .max)
             } else {
-                _ = fileHandle?.seekToEndOfFile()
+                // unsupported
+                throw OutputStreamError.unableToOpen(fileURL.path)
             }
         } catch {
             throw OutputStreamError.unableToOpen(fileURL.path)
@@ -65,7 +68,7 @@ internal class OutputFileStream {
     
     func write(_ data: Data) throws {
         guard data.isEmpty == false else { return }
-        if #available(macOS 10.15.4, iOS 13.4, macCatalyst 13.4, tvOS 13.4, watchOS 6.2, *) {
+        if #available(macOS 10.15.4, iOS 13.4, macCatalyst 13.4, tvOS 13.4, watchOS 13.4, *) {
             do {
                 try fileHandle?.write(contentsOf: data)
             } catch {

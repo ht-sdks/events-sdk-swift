@@ -343,7 +343,7 @@ final class Session_Tests: XCTestCase {
         waitUntilStarted(analytics: analytics)
         analytics.track(name: "Purchase Completed")
 
-        guard let urls: [URL] = analytics.storage.read(.events), let url = urls.first else {
+        guard let urls = analytics.storage.read(.events) as? [URL], let url = urls.first else {
             XCTFail("Expected event batch file")
             return
         }

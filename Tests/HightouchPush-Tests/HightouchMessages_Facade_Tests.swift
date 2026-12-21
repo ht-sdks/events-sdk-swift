@@ -23,7 +23,7 @@ final class HightouchMessages_Facade_UngatedTests: XCTestCase {
             XCTAssertEqual(messages, [])
             completionExpectation.fulfill()
         }
-        await fulfillment(of: [completionExpectation], timeout: 2)
+        wait(for: [completionExpectation], timeout: 2)
 
         let asyncMessages = await HightouchMessages.loadMessages(matching: HightouchMessageQuery())
         XCTAssertEqual(asyncMessages, [])
@@ -89,7 +89,7 @@ final class HightouchMessages_Facade_Tests: XCTestCase {
             XCTAssertEqual(messages, [])
             completionExpectation.fulfill()
         }
-        await fulfillment(of: [completionExpectation], timeout: 2)
+        wait(for: [completionExpectation], timeout: 2)
 
         let asyncMessages = await HightouchMessages.loadMessages(matching: HightouchMessageQuery())
         XCTAssertEqual(asyncMessages, [])

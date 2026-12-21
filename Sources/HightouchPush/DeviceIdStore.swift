@@ -7,7 +7,7 @@ import Foundation
 /// transferring to another device does not copy the ID. It is separate from `UserDefaults` and
 /// analytics storage, so logout and `reset()` cannot remove it.
 final class DeviceIdStore: @unchecked Sendable {
-    static let shared = DeviceIdStore { try DeviceIdStore.defaultFileURL() }
+    static let shared = DeviceIdStore(fileURL: DeviceIdStore.defaultFileURL)
 
     private let fileURL: @Sendable () throws -> URL
     private let lock = NSLock()
