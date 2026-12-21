@@ -153,13 +153,11 @@ struct MobileRequest: Codable, CustomStringConvertible {
             case "platform":
                 guard value as? String == "ios" else { throw MobileRequestError.invalidRequest }
             case "token":
-                guard let token = value as? String, !token.isEmpty, token.utf8.count.isMultiple(of: 2),
-                      token.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                guard let token = value as? String, token.utf8.count.isMultiple(of: 2), isLowercaseHex(token) else {
                     throw MobileRequestError.invalidRequest
                 }
             case "userId", "profileId":
-                guard let id = value as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      !Self.hasControlCharacters(id) else { throw MobileRequestError.invalidRequest }
+                guard let id = value as? String, validMobileUser(id) else { throw MobileRequestError.invalidRequest }
             case "expectedConsentVersion":
                 guard let version = value as? String, !version.isEmpty else { throw MobileRequestError.invalidRequest }
             case "consentStatus":
@@ -178,7 +176,7 @@ struct MobileRequest: Codable, CustomStringConvertible {
 
     private static func uuid(_ value: Any, device: Bool = false) throws -> String {
         guard let text = value as? String, let id = UUID(uuidString: text), text.uppercased() == id.uuidString,
-              !device || (id.uuid.6 >> 4 == 4 && id.uuid.8 >> 6 == 2) else {
+              !device || isUUIDv4(id) else {
             throw MobileRequestError.invalidRequest
         }
         return id.uuidString.lowercased()
@@ -187,10 +185,6 @@ struct MobileRequest: Codable, CustomStringConvertible {
     static func isBoolean(_ value: Any) -> Bool {
         guard let number = value as? NSNumber else { return false }
         return CFGetTypeID(number) == CFBooleanGetTypeID()
-    }
-
-    private static func hasControlCharacters(_ text: String) -> Bool {
-        text.unicodeScalars.contains { $0.properties.generalCategory == .control }
     }
 
     private static func metadata(_ value: Any) throws -> [String: String] {

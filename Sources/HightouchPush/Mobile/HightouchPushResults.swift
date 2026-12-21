@@ -29,8 +29,3 @@ public enum HightouchPushDataDeletionStatus: Sendable, Equatable, Codable {
 }
 
 func mobileID() -> String { UUID().uuidString.lowercased() }
-
-func validMobileUser(_ id: String) -> Bool {
-    !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        && id.rangeOfCharacter(from: .controlCharacters) == nil
-}

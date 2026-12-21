@@ -99,11 +99,14 @@ final class MobileAPI_Tests: XCTestCase {
 
     func testStrictInputsAndOptionalFields() throws {
         let invalid: [(MobileOperation, [String: Any])] = [
+            (.register, ["deviceId": device, "token": "", "platform": "ios"]),
+            (.register, ["deviceId": device, "token": "0g", "platform": "ios"]),
             (.register, ["deviceId": device, "token": "AA", "platform": "ios"]),
             (.register, ["deviceId": device, "token": "a", "platform": "ios"]),
             (.register, ["deviceId": device, "platform": "ios"]),
             (.register, ["deviceId": device, "token": "aa", "platform": "ios", "metadata": ["jwt": jwt]]),
             (.state, ["deviceId": "22222222-2222-1222-8222-2222222222bb"]),
+            (.state, ["deviceId": "22222222-2222-4222-0222-2222222222bb"]),
             (.wipe, ["deviceId": device, "expectedLinkVersion": 2, "cancelIntent": key]),
             (.logout, ["deviceId": device, "expectedLinkVersion": -1]),
             (.logout, ["deviceId": device, "expectedLinkVersion": "01"]),
@@ -125,6 +128,31 @@ final class MobileAPI_Tests: XCTestCase {
         XCTAssertEqual(register.bodyFields["metadata"] as? [String: String], ["sdkVersion": "2"])
         XCTAssertNil(register.bodyFields["startPaused"])
         XCTAssertFalse(String(reflecting: register).contains("abcd"))
+    }
+
+    func testIdentityAndMetadataDistinguishControlsFromFormatCharacters() throws {
+        func link(_ user: String) throws -> MobileRequest {
+            try MobileRequest(operation: .link, fields: [
+                "deviceId": device, "expectedLinkVersion": 1, "intentRequestId": intent, "userId": user
+            ])
+        }
+        func profile(_ user: String) throws -> MobileRequest {
+            try MobileRequest(operation: .profileRead, fields: ["profileId": user, "topicId": topic])
+        }
+        let joined = " A\u{200D}B "
+        XCTAssertTrue(validMobileUser(joined))
+        XCTAssertEqual(try link(joined).bodyFields["userId"] as? String, joined)
+        XCTAssertEqual(try profile(joined).bodyFields["profileId"] as? String, joined)
+        for invalid in ["", "  ", "a\u{0}b", "a\nb", "a\u{7F}b", "a\u{9F}b"] {
+            XCTAssertFalse(validMobileUser(invalid))
+            XCTAssertThrowsError(try link(invalid))
+            XCTAssertThrowsError(try profile(invalid))
+        }
+        let register = try MobileRequest(operation: .register, fields: [
+            "deviceId": device, "token": "abcd", "platform": "ios",
+            "metadata": ["deviceModel": joined, "os": "a\u{9F}b"]
+        ])
+        XCTAssertEqual(register.bodyFields["metadata"] as? [String: String], ["deviceModel": joined])
     }
 
     func testJournalChecksRequiredKeyAndPreservesOriginalBytes() throws {
@@ -242,7 +270,8 @@ final class MobileAPI_Tests: XCTestCase {
             XCTAssertEqual(code, expected)
             XCTAssertEqual(retry, 45)
         }
-        for (status, body) in [(302, ""), (500, ""), (502, ""), (503, ""), (503, #"{"code":"dependency_unavailable"}"#),
+        for (status, body) in [(302, ""), (408, ""), (425, #"{"code":"invalid_request"}"#),
+                               (500, ""), (502, ""), (503, ""), (503, #"{"code":"dependency_unavailable"}"#),
                                (504, #"{"code":"installation_invalid"}"#)] {
             guard case .ambiguous = decode(status, body, for: request) else { return XCTFail("Expected ambiguous \(status)") }
         }
@@ -273,16 +302,97 @@ final class MobileAPI_Tests: XCTestCase {
         }
         wait(for: [done], timeout: 5)
     }
+
+    func testTransportRejectsInvalidJWTBeforeStartingTask() throws {
+        let client = MobileAPIClient(protocolClasses: [PlainTextThrottle.self])
+        let request = try MobileRequest(operation: .profileRead, fields: ["profileId": "user", "topicId": topic])
+        let environment = try MobileEnvironment(appId: app, region: .awsUsEast1)
+        let done = expectation(description: "Local JWT rejection")
+        let handle = client.send(request, environment: environment, credential: credential, jwt: "a.b.c,d") {
+            defer { done.fulfill() }
+            guard case .failure("jwt_invalid", 401, nil) = $0 else { return XCTFail("Expected invalid JWT") }
+        }
+        XCTAssertFalse(handle is URLSessionTask)
+        wait(for: [done], timeout: 5)
+    }
+
+    func testTransportTimeoutIsAmbiguous() throws {
+        try assertAmbiguousTransport(TimeoutProtocol.self)
+    }
+
+    func testTransportCancellationInFlightIsAmbiguous() throws {
+        try assertAmbiguousTransport(PendingProtocol.self, cancel: true)
+    }
+
+    #if !canImport(FoundationNetworking)
+    // swift-corelibs-foundation traps in URLProtocolClient.wasRedirectedTo.
+    func testTransportRefusesRedirectWithoutSendingToDestination() throws {
+        try assertAmbiguousTransport(RedirectProtocol.self)
+    }
+    #endif
+
+    private func assertAmbiguousTransport(_ stub: MobileStubProtocol.Type, cancel: Bool = false) throws {
+        let client = MobileAPIClient(protocolClasses: [stub])
+        let request = try MobileRequest(operation: .state, fields: ["deviceId": device])
+        let environment = try MobileEnvironment(appId: app, region: .awsUsEast1)
+        let started = expectation(forNotification: stub.started, object: nil, handler: nil)
+        let done = expectation(description: "Ambiguous transport result")
+        let handle = client.send(request, environment: environment, credential: credential, jwt: nil) {
+            defer { done.fulfill() }
+            guard case .ambiguous = $0 else { return XCTFail("Expected an ambiguous result") }
+        }
+        wait(for: [started], timeout: 5)
+        if cancel { handle.cancel() }
+        wait(for: [done], timeout: 5)
+    }
 }
 
-private final class PlainTextThrottle: URLProtocol {
+private class MobileStubProtocol: URLProtocol {
+    class var started: Notification.Name { Notification.Name(String(reflecting: self) + ".started") }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        NotificationCenter.default.post(name: Self.started, object: nil)
+    }
+    override func stopLoading() {}
+}
+
+private final class PlainTextThrottle: MobileStubProtocol {
     override func startLoading() {
         let response = HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data("Too many requests".utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
-    override func stopLoading() {}
 }
+
+private final class TimeoutProtocol: MobileStubProtocol {
+    override func startLoading() {
+        super.startLoading()
+        client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+    }
+}
+
+private final class PendingProtocol: MobileStubProtocol {}
+
+#if !canImport(FoundationNetworking)
+private final class RedirectProtocol: MobileStubProtocol {
+    override func startLoading() {
+        let destination = URL(string: "https://redirect.invalid/devices/state")!
+        guard request.url != destination else {
+            XCTFail("Mobile client followed the redirect")
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 307, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Location": destination.absoluteString])!
+        var redirect = request
+        redirect.url = destination
+        super.startLoading()
+        client?.urlProtocol(self, wasRedirectedTo: redirect, redirectResponse: response)
+        // When the delegate declines, URLSession still waits for the original 307 response.
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+#endif

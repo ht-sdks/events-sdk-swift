@@ -54,8 +54,7 @@ struct InstallationCredential: Codable, Equatable, Sendable, CustomStringConvert
         let base64 = secret.replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/") + "="
         guard v == 1,
-              let id = UUID(uuidString: deviceId), id.uuidString.lowercased() == deviceId,
-              id.uuid.6 >> 4 == 4, id.uuid.8 >> 6 == 2,
+              let id = UUID(uuidString: deviceId), id.uuidString.lowercased() == deviceId, isUUIDv4(id),
               UUID(uuidString: generation)?.uuidString.lowercased() == generation,
               secret.utf8.count == 43, let data = Data(base64Encoded: base64),
               data.count == 32, Self.encodeSecret(data) == secret else {

@@ -40,6 +40,9 @@ enum MobileResponse {
             guard let object = jsonObject(data),
                   let envelope = MobileEnvelope(object, request: request, deviceId: deviceId) else { return .ambiguous }
             return .success(envelope)
+        case 408, 425:
+            // Request Timeout and Too Early must trigger a probe, not a permanent input block.
+            return .ambiguous
         case 400...499, 503:
             let retry = retryAfter(http)
             // The listener and shared WAF can answer before the Mobile API sees the request.

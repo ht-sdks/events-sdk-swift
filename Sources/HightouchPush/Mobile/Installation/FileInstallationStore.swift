@@ -11,9 +11,7 @@ struct FileInstallationStore: InstallationStoring {
     }
 
     private func location(_ key: String) throws -> URL {
-        guard !key.isEmpty, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-            throw InstallationStoreError.corrupt
-        }
+        guard isLowercaseHex(key) else { throw InstallationStoreError.corrupt }
         let manager = FileManager.default
         let root = try directory ?? manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                 appropriateFor: nil, create: true)
