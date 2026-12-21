@@ -36,7 +36,7 @@ No other external dependencies. The SDK is intentionally lightweight.
 ### 1. Pre-flight Checks
 
 ```bash
-# Check Swift version (minimum 5.7 required, see Package.swift swift-tools-version)
+# Check Swift version (minimum 5.9 required, see Package.swift swift-tools-version)
 swift --version
 
 # Ensure you're at the repository root
@@ -176,6 +176,7 @@ The CI runs on two platforms. To replicate locally:
 
 ```bash
 swift build
+swift build --package-path Tests/Compatibility
 swift test
 ```
 
@@ -224,11 +225,12 @@ Runs on push/PR to `main`. Jobs:
 
 | Job                        | Runner               | What it does                                                                |
 | -------------------------- | -------------------- | --------------------------------------------------------------------------- |
-| `build_and_test_spm_mac`   | macOS 15, Xcode 16.4 | `swift build` + `swift test`                                                |
+| `build_and_test_spm_mac`   | macOS 15, Xcode 16.4 | Builds the SDK and `Tests/Compatibility`, then runs `swift test`             |
 | `build_and_test_spm_linux` | Ubuntu 24.04, Swift 6.4 | `swift build` + `swift test --enable-test-discovery`                        |
 | `build_and_test_ios`       | macOS 15, Xcode 26.3 | `xcodebuild test` on iPhone 17 Pro simulator                                |
 | `build_and_test_tvos`      | macOS 15, Xcode 26.3 | `xcodebuild test` on Apple TV simulator                                     |
 | `build_and_test_watchos`   | macOS 15, Xcode 16.4 | `xcodebuild test` on Apple Watch Series 10 (46mm) simulator                 |
+| `build_push_test_app`      | macOS 15, Xcode 26.3 | XcodeGen + unsigned simulator build of PushTestApp and its service extension |
 | `build_and_test_examples`  | macOS 15, Xcode 16.4 | Builds BasicExample, ObjCExample, UIKitExample, WeatherWidget, Mac Catalyst |
 
 ### Release Workflow (`.github/workflows/xcframework-release.yml`)
