@@ -55,7 +55,7 @@ enum HightouchMessagesTrigger {
         }
 
         // In the foreground there's no OS budget to protect, so skip the background task and flush.
-        let isForeground = UIApplication.shared.applicationState == .active
+        let isForeground = HightouchPush.applicationIsActive()
         let completion = TriggerCompletion(
             isForeground: isForeground,
             completionHandler: completionHandler,
