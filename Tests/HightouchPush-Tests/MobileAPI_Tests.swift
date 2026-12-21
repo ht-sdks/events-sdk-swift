@@ -29,9 +29,9 @@ final class MobileAPI_Tests: XCTestCase {
         // Pinned to the strict schemas and routing in hightouch @ 72c3159b.
         let fixtures: [(MobileOperation, String, String, [String: Any], String?)] = [
             (.register, "POST", "devices",
-             ["deviceId": device, "token": "01af", "platform": "ios", "startPaused": true,
+             ["deviceId": device, "token": "01af", "platform": "ios", "startLinkIntent": true,
               "metadata": ["osNotificationPermission": "not_determined", "os": "iOS"]],
-             #"{"deviceId":"\#(device)","metadata":{"os":"iOS","osNotificationPermission":"not_determined"},"platform":"ios","startPaused":true,"token":"01af"}"#),
+             #"{"deviceId":"\#(device)","metadata":{"os":"iOS","osNotificationPermission":"not_determined"},"platform":"ios","startLinkIntent":true,"token":"01af"}"#),
             (.token, "PUT", "devices/token",
              ["deviceId": device, "expectedTokenVersion": 5, "token": "ffee", "metadata": ["locale": "en_US"]],
              #"{"deviceId":"\#(device)","expectedTokenVersion":5,"metadata":{"locale":"en_US"},"token":"ffee"}"#),
@@ -126,7 +126,7 @@ final class MobileAPI_Tests: XCTestCase {
             "metadata": ["sdkVersion": "2", "timezone": "not/a/zone", "os": "a\n", "deviceModel": String(repeating: "🦉", count: 129)]
         ])
         XCTAssertEqual(register.bodyFields["metadata"] as? [String: String], ["sdkVersion": "2"])
-        XCTAssertNil(register.bodyFields["startPaused"])
+        XCTAssertNil(register.bodyFields["startLinkIntent"])
         XCTAssertFalse(String(reflecting: register).contains("abcd"))
     }
 

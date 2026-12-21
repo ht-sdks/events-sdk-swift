@@ -112,7 +112,7 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertNil(engine.view.deviceId)
         engine.observe("1122334455667788", fromOS: true)
         let registration = try answer(.register)
-        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNil(registration.fields["startLinkIntent"])
         XCTAssertNotEqual(engine.view.deviceId, id)
         XCTAssertNotNil(engine.view.record?.guestVersion)
     }
@@ -129,7 +129,7 @@ final class MobileAuthFlow_Tests: XCTestCase {
         engine.observe("1122334455667788", fromOS: true)
         let registration = try answer(.register)
         XCTAssertNotEqual(registration.credential.deviceId, old)
-        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNil(registration.fields["startLinkIntent"])
         XCTAssertNotNil(engine.view.record?.guestVersion)
     }
 
@@ -219,7 +219,7 @@ final class MobileAuthFlow_Tests: XCTestCase {
         try answer(.wipe)
         XCTAssertNil(engine.view.record?.desired)
         engine.observe("aabb", fromOS: true)
-        XCTAssertNil(try answer(.register).fields["startPaused"])
+        XCTAssertNil(try answer(.register).fields["startLinkIntent"])
         XCTAssertFalse(engine.queue.sync { engine.flight != nil })
 
         let credentials = engine.runtime.credentials

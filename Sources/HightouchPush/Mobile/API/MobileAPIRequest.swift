@@ -28,7 +28,7 @@ enum MobileOperation: String, Codable, CaseIterable {
         let choice: Set<String> = ["topicId", "expectedConsentVersion", "consentStatus"]
         switch self {
         case .register:
-            return Route("POST", "devices", ["deviceId", "token", "platform"], optional: ["metadata", "startPaused"])
+            return Route("POST", "devices", ["deviceId", "token", "platform"], optional: ["metadata", "startLinkIntent"])
         case .token:
             return Route("PUT", "devices/token", ["deviceId", "token", "expectedTokenVersion"], optional: ["metadata"])
         case .intent:
@@ -148,7 +148,7 @@ struct MobileRequest: Codable, CustomStringConvertible {
             case "expectedLinkVersion", "expectedTokenVersion":
                 guard let version = value as? Int, !Self.isBoolean(value),
                       (0...9_007_199_254_740_991).contains(Int64(version)) else { throw MobileRequestError.invalidRequest }
-            case "startPaused", "intentOnly":
+            case "startLinkIntent", "intentOnly":
                 guard Self.isBoolean(value) else { throw MobileRequestError.invalidRequest }
             case "platform":
                 guard value as? String == "ios" else { throw MobileRequestError.invalidRequest }

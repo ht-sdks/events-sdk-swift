@@ -74,7 +74,7 @@ final class MobileFacade_Tests: XCTestCase {
         XCTAssertFalse(engine.queue.sync { engine.flight != nil })
         HightouchPush.register(token: Data([0xbe, 0xef]))
         let registration = try answer(.register)
-        XCTAssertEqual(registration.fields["startPaused"] as? Bool, true)
+        XCTAssertEqual(registration.fields["startLinkIntent"] as? Bool, true)
         try answer(.intent)
         try answer(.link)
         HightouchPush.initialize(analytics: analytics, config: config)

@@ -166,7 +166,7 @@ final class MobileTestServer: MobileSending {
             }
             devices[id] = Device(environment: call.environment, credential: call.credential,
                                  token: try XCTUnwrap(fields["token"] as? String),
-                                 paused: fields["startPaused"] as? Bool == true)
+                                 paused: fields["startLinkIntent"] as? Bool == true)
         }
         guard var device = devices[id], device.environment == call.environment, device.credential == call.credential else {
             return .failure(code: "installation_invalid", status: 401, retryAfter: nil)

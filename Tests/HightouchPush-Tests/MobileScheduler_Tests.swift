@@ -58,6 +58,28 @@ struct MobileStateFixture {
 final class MobileScheduler_Tests: XCTestCase {
     private let f = MobileStateFixture()
 
+    func testRegistrationAcceptsOnlyItsOwnPendingIntentInTheSameSession() throws {
+        var initial = f.first
+        initial.session = f.session
+        let registration = try f.scheduler().attempt(.register, initial)
+        var signedIn = initial
+        signedIn.snapshot = f.snapshot("link_pending", intent: registration.key)
+        signedIn.completeAttempt(registration, now: f.now, receipt: registration.key)
+        XCTAssertEqual(signedIn.intent?.key, registration.key)
+        XCTAssertEqual(signedIn.intent?.version, 0)
+
+        var other = initial
+        other.snapshot = f.snapshot("link_pending", intent: mobileID())
+        other.completeAttempt(registration, now: f.now, receipt: registration.key)
+        XCTAssertNil(other.intent)
+
+        var switched = initial
+        switched.session = MobileSession(userId: "B")
+        switched.snapshot = signedIn.snapshot
+        switched.completeAttempt(registration, now: f.now, receipt: registration.key)
+        XCTAssertNil(switched.intent)
+    }
+
     func testLaneOrderAndCollectionGates() throws {
         let scheduler = f.scheduler()
         var registration = f.first
@@ -207,9 +229,9 @@ final class MobileScheduler_Tests: XCTestCase {
     func testRegistrationPauseAndMetadataFallback() throws {
         let scheduler = f.scheduler()
         var first = f.first
-        XCTAssertNil(try scheduler.attempt(.register, first).request.bodyFields["startPaused"])
+        XCTAssertNil(try scheduler.attempt(.register, first).request.bodyFields["startLinkIntent"])
         first.session = f.session
-        XCTAssertEqual(try scheduler.attempt(.register, first).request.bodyFields["startPaused"] as? Bool, true)
+        XCTAssertEqual(try scheduler.attempt(.register, first).request.bodyFields["startLinkIntent"] as? Bool, true)
         for (op, initial) in [(MobileOperation.register, first), (.token, f.guest)] {
             var record = initial
             let original = try scheduler.attempt(op, record)
