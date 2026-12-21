@@ -4,7 +4,7 @@ This file provides instructions for AI agents working on this Swift SDK.
 
 ## Project Overview
 
-- **Language**: Swift (swift-tools-version 5.7+)
+- **Language**: Swift (swift-tools-version 5.9+)
 - **Package Manager**: Swift Package Manager (SPM)
 - **Testing**: XCTest
 - **CI**: GitHub Actions (Xcode 16.4 and 26.3 on macOS 15, Swift 6.4 on Linux)
@@ -17,7 +17,7 @@ This file provides instructions for AI agents working on this Swift SDK.
 | -------- | --------------- |
 | macOS    | 10.15           |
 | iOS      | 13.0            |
-| tvOS     | 11.0            |
+| tvOS     | 12.0            |
 | watchOS  | 7.1             |
 | Linux    | (Swift 5.10.1)  |
 
@@ -80,7 +80,8 @@ swift test
 swift test --enable-test-discovery
 ```
 
-Record the number of passing tests before making any changes. As of the current codebase, the Linux test suite runs **53 tests with 0 failures**. This ensures you can verify nothing broke after upgrading.
+Record the number of passing tests before making any changes. Use the current Linux
+discovery run for its baseline; platform-gated suites have different totals.
 
 ### 3. Check Current Dependency Versions
 
@@ -165,7 +166,7 @@ swift test --filter Analytics_Tests
 swift test --filter Analytics_Tests/testTrack
 ```
 
-Compare test results to baseline (**53 tests, 0 failures** on Linux). Fix any failures before proceeding.
+Compare test results to the baseline on the same platform. Fix any failures before proceeding.
 
 ### 7. Verify CI Would Pass
 
@@ -292,6 +293,23 @@ This version string is used in:
 ---
 
 ## Testing Patterns
+
+### Mobile push
+
+- `mobileRegion == nil` keeps legacy behavior unless an old Mobile installation
+  still needs decommissioning. Never fall back to analytics token events on failure.
+- Run `swift test --filter 'Mobile|Consent|JWT|Installation'` for the injected
+  transport, storage, auth, inbox and crash tests. `swift build --package-path Tests/Compatibility`
+  checks source compatibility from outside the package. The real engine runs only
+  in iOS / Mac Catalyst host apps; use injected stores everywhere else.
+- The writer queue owns the entire record. Persist before sending; never add a JWT
+  or installation secret to that record. A cancelled request may have committed.
+  Recover evidence independently from snapshot advancement, and never let ordinary
+  work delay logout or wipe. A cached APNs token may never claim an address.
+- `build_push_test_app` generates the app and service extension from XcodeGen.
+  See `Examples/apps/PushTestApp/README.md` for TLS, local JWT and device checks.
+  Before release, require a mixed legacy/Mobile row dispatch test on the backend:
+  the old row must not suppress the Mobile delivery, and there must be just one send.
 
 > **`swift test` on macOS runs ZERO iOS-gated tests.** Any test file wrapped in
 > `#if os(iOS) || targetEnvironment(macCatalyst)` contributes **nothing** to a plain `swift test`

@@ -31,9 +31,104 @@ your app's privacy report.
 Data you pass in yourself, such as email, name, or phone number in `identify` traits or `track`
 properties, is specific to your app. Declare those data types in your app's own privacy manifest.
 
+## Mobile push (iOS and Mac Catalyst)
+
+Add the `HightouchPush` product. **Set `mobileRegion` for working push on current
+backends.** The existing `HightouchPushConfig(appId:)` still compiles and uses legacy
+analytics events, but the current backend ignores legacy registrations and disables.
+The Mobile API is separate from the events host, and never falls back to legacy on error.
+
+```swift
+import Hightouch
+import HightouchPush
+
+var push = HightouchPushConfig(appId: appUUID, mobileRegion: .awsUsEast1)
+push.authDelegate = authDelegate // optional; retain the delegate in your app
+HightouchPush.initialize(analytics: analytics, config: push)
+
+// In application(_:didRegisterForRemoteNotificationsWithDeviceToken:) only:
+HightouchPush.register(token: deviceToken)
+
+// At sign-in, using your own authenticated backend's response:
+let result = await HightouchPush.identify(userId: pkid, jwt: jwt)
+```
+
+Use `.awsUsEast1` or `.awsUsEast2`. The messages host is configured separately;
+the regional east-2 gateway does not serve inbox requests. A user inbox sync waits
+for confirmation of both the link and the token it will present. App extensions
+never start the Mobile engine. Other platforms report `.unavailable(.unsupportedPlatform)`.
+
+### Sign-in and recovery
+
+- Pass the exact profile ID and matching JWT subject, including case, spaces and Unicode
+  composition. Profile lookup may trim and lowercase the ID; authentication does not.
+  The SDK never calls your backend or stores the JWT on disk. Never ship signing keys.
+- `identify(userId:)` and the traits variants remain synchronous. Supply `jwt: nil`
+  to get an async result without a token. `.registrationRequired` keeps the sign-in
+  pending and automatically continues after registration. Check `linkState` for the
+  acknowledged state; `userId` is the desired local user. Direct calls to `Analytics`
+  do not sign in or out of push.
+- `HightouchPush.setJWT(jwt, forUserId: pkid)` resumes a blocked link for the current
+  sign-in. Implement `HightouchPushAuthDelegate.hightouchPushJWT(forUserId:reason:)`
+  for unattended recovery, including after relaunch. Rejected authentication leaves
+  marketing paused; an accepted warning is a completed, unverified operation. To
+  reverify a linked user explicitly call `identify` with a new JWT.
+
+### Consent
+
+Keep the version with the preference displayed on screen, never in a shared
+“latest version” slot. A full profile read needs a verified JWT.
+
+```swift
+if case .loaded(let displayed) = await HightouchPush.getSubscription(
+    pkid: pkid, topicId: topicId, jwt: jwt
+) {
+    // After the user confirms this choice:
+    let result = await HightouchPush.updateSubscription(
+        pkid: pkid, topicId: topicId, status: .unsubscribed,
+        version: displayed.version, jwt: jwt
+    )
+}
+```
+
+For changes without display use `.prepared(let version)` from
+`prepareSubscriptionUpdate(pkid:topicId:jwt:)`, or `HightouchPushConsentVersion(external:)`
+for a Consent Center version. For guests use `getGuestSubscription(topicId:)` and
+`updateGuestSubscription(topicId:status:version:)`. A failed profile call never becomes
+a guest call. Re-read and reconfirm after `.needsVersion` or `.staleConsent`.
+`.savedUnverified` is complete. `.indeterminate(current:)` means a write may have
+committed: the SDK never automatically repeats it, and a later read cannot prove who wrote.
+
+### Cutover and deletion
+
+The installation gets a new device ID and a device-only Keychain secret. The SDK
+seeds an existing signed-in user once only with in-place upgrade evidence. A fresh OS
+callback is required to claim a token. Registration requests a marketing pause only
+if sign-in is pending; guest topic defaults apply otherwise, subject to server policy.
+Legacy preferences are not migrated. The one-time legacy `deleted` event (with the
+old ID and token) also appears in the warehouse; ordinary token lifecycle operations
+use the Mobile API, while engagement remains on analytics. Heartbeats use the last
+acknowledged upload. Push-enabled analytics carries `context.htevents.device_id`.
+
+`logout()` unlinks the device. `wipeData()` disables collection and requests
+revocation; use `dataDeletionStatus` or the auth delegate to observe completion.
+`.noServerRecord` is not proof this request erased the record. Background delivery
+is not guaranteed if the app never runs again. Delivered and queued analytics and
+cached messages are not erased. After wipe or credential invalidation, enrollment
+requires collection enabled and a new OS callback. The old identity and choices
+are not replayed; explicitly identify again. A login during a wipe waits for the next installation.
+
+With data collection off, logout, cancellation, wipe, unsubscribe and required
+state/version reads still work. With `analytics.enabled == false`, no Mobile request
+is sent and safety work remains pending. Changing or removing the Mobile configuration
+revokes the previous installation first. **Roll forward after cutover**: binaries
+without Mobile support cannot revoke a live link; pause server-side if needed.
+See [PushTestApp](Examples/apps/PushTestApp/README.md) for local TLS setup and QA.
+
 ### Push notification permission
 
-`HightouchPush` includes the last known `os_notification_permission` on `registered` and `disabled`
+Mobile registration and token refresh include `osNotificationPermission` metadata.
+Legacy mode includes the last known `os_notification_permission` on `registered` and `disabled`
 push token events. It mirrors `UNAuthorizationStatus`: `authorized`, `provisional`, `ephemeral`,
 `denied` or `not_determined`. If no permission is available yet or the status is unknown, the SDK
 omits the property. This setting doesn't affect silent pushes.
@@ -43,8 +138,8 @@ push reaches `HightouchAppIntegration.application(_:didReceiveRemoteNotification
 Silent push handling waits up to one second for the check. If it times out, the SDK checks again
 at the next opportunity.
 
-With an APNs token and data collection enabled, a permission change queues a `registered` event
-without waiting for the token heartbeat. Foreground updates use the normal analytics batch.
+With an APNs token and data collection enabled, a permission change triggers a token update
+without waiting for the heartbeat. Only legacy foreground updates use the normal analytics batch.
 You don't need to call the SDK after the permission prompt. To check immediately from your
 authorization callback, you can optionally call `refreshNotificationPermission()`:
 
