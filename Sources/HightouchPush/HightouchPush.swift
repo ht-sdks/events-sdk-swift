@@ -193,13 +193,12 @@ extension HightouchPush {
     /// UIApplication.shared.registerForRemoteNotifications() internally on identify(), so this
     /// callback fires automatically on every login — no manual call needed on login.
     ///
-    /// What this does:
-    /// 1. Stores the token and calls analytics.setDeviceToken(_:) on every call, so events stay
-    ///    tagged via context.device.token.
-    /// 2. Tracks a `registered` event when the token or notification permission changes, or the
-    ///    heartbeat interval elapses. `identify(...)` forces registration on login.
-    /// 3. After that login re-association, flushes it and syncs messages for the new user, whose
-    ///    inbox the gateway can't serve until the token is linked.
+    /// In Mobile mode, this callback authorizes a new registration or token rotation.
+    /// Do not call it with a cached token. Inbox sync waits for confirmation of both
+    /// the token and the user link. The token is omitted from analytics context.
+    ///
+    /// Legacy mode instead adds the token to analytics context and sends a `registered`
+    /// event on login, token or permission changes, and periodic heartbeats.
     public static func register(token: Data) {
         let previousToken = _apnsToken
         _apnsToken = token
@@ -385,33 +384,14 @@ extension HightouchPush {
 
     /// Identify the current user.
     ///
-    /// This is NOT the same as calling analytics.identify() directly. Beyond identifying the
-    /// user, it handles two push-specific responsibilities:
+    /// Use this instead of calling `Analytics.identify` directly: it also requests
+    /// an APNs callback and updates the push identity. Switching users resets
+    /// analytics, generating a new anonymous ID.
     ///
-    /// 1. TOKEN RE-REGISTRATION — calls UIApplication.shared.registerForRemoteNotifications()
-    ///    internally. This causes iOS to re-fire didRegisterForRemoteNotificationsWithDeviceToken,
-    ///    which the developer has already wired to HightouchPush.register(token:). The result is
-    ///    a fresh track("CEP Push Token Events") event with provider_event_type "registered"
-    ///    carrying the new userId — without the
-    ///    developer needing to do anything extra on login.
-    ///
-    /// 2. USER-SWITCH — if a DIFFERENT user was previously identified, calls logout() first
-    ///    to cleanly disassociate the old user's token before identifying the new one.
-    ///    This means analytics.reset() IS called on user-switch, generating a new anonymousId.
-    ///    The anonymousId instability across user-switches is a known open question.
-    ///
-    ///   No previous user  →  registerForRemoteNotifications()
-    ///                        analytics.identify(newUserId)
-    ///
-    ///   Same user again   →  registerForRemoteNotifications()
-    ///                        analytics.identify(userId)
-    ///
-    ///   Different user    →  logout()                            (disassociate + reset)
-    ///                        registerForRemoteNotifications()
-    ///                        analytics.identify(newUserId)
-    ///
-    /// Analytics+Push customers must use HightouchPush.identify() instead of
-    /// analytics.identify() directly, so that neither of the above steps is skipped.
+    /// Mobile mode records a sign-in and links it after registration, detaching
+    /// any previous user first. To supply a JWT and observe the result, use
+    /// `await HightouchPush.identify(userId:jwt:)`. Legacy mode re-registers
+    /// the token through analytics instead.
     public static func identify(userId: String) {
         performIdentify(userId: userId) {
             analytics.identify(userId: userId)
@@ -493,11 +473,9 @@ extension HightouchPush {
 
     /// Log out the current user.
     ///
-    /// 1. Fires track("CEP Push Token Events") with provider_event_type "disabled" so the
-    ///    token is disassociated from the current user.
-    /// 2. Calls analytics.reset(), which clears userId and generates a new anonymousId.
-    ///
-    /// Called both explicitly by the developer and internally by identify() on user-switch.
+    /// Mobile mode queues a durable unlink or cancellation, even with collection
+    /// off. Legacy mode sends a `disabled` token event instead. If signed in,
+    /// this also resets analytics and generates a new anonymous ID.
     public static func logout() {
         let binding = mobile
         if binding.mobile {
@@ -584,12 +562,13 @@ extension HightouchPush {
     /// the user, call `setDataCollectionEnabled(false)` instead.
     ///
     /// 1. Turns data collection off and stores that choice, as `setDataCollectionEnabled(false)` does.
-    /// 2. Sends track("CEP Push Token Events") with provider_event_type "deleted" for the current
-    ///    user, so Hightouch deletes its record of this device.
+    /// 2. Queues a Mobile installation deletion, or sends a legacy `deleted` token event.
+    ///    Check `dataDeletionStatus` for the remote outcome in Mobile mode.
     /// 3. Logs out locally like `logout()`, without sending a "disabled" event: clears the user id
     ///    and generates a new anonymousId.
     ///
     /// To resume, call `setDataCollectionEnabled(true)` and then `identify`.
+    /// Mobile mode requires a fresh APNs callback after deletion.
     ///
     /// It does not delete events already delivered to your warehouse or the messages cached on
     /// this device. A new Mobile installation gets a new ID; legacy mode keeps its ID.
