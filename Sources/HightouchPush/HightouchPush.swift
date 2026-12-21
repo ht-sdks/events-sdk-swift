@@ -148,6 +148,9 @@ public final class HightouchPush {
         if let token = _apnsToken {
             analytics.setDeviceToken(hexEncode(token))
         }
+        let plugin = analytics.find(pluginType: DeviceIdPlugin.self) ?? DeviceIdPlugin()
+        plugin.bind { [deviceIdStore] in deviceIdStore.getOrCreate() }
+        if plugin.analytics == nil { analytics.add(plugin: plugin) }
         configureBadgeFeatures(config: config)
         configureForegroundHeartbeat()
         // Late initialization misses the current session's didBecomeActive notification.
