@@ -18,6 +18,9 @@ public class Analytics {
             return system.configuration
         }
     }
+    /// Used by HightouchPush to resume work paused while analytics was disabled.
+    @_spi(HightouchInternal) @Atomic public var onPushResume: (() -> Void)? = nil
+
     internal var store: Store
     internal var storage: Storage
     @Atomic private var dataCollectionEnabledValue: Bool = true
@@ -174,7 +177,9 @@ extension Analytics {
             return false
         }
         set(value) {
+            let resuming = value && !enabled
             store.dispatch(action: System.ToggleEnabledAction(enabled: value))
+            if resuming { onPushResume?() }
         }
     }
     

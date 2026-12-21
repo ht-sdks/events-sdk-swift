@@ -96,6 +96,35 @@ final class MobileFacade_Tests: XCTestCase {
         XCTAssertNil(HightouchPush.userId)
     }
 
+    private func queueRemovalWhileDisabled(wipe: Bool) throws {
+        HightouchPush.initialize(analytics: analytics, config: config)
+        HightouchPush.register(token: Data([0xab, 0xcd]))
+        try answer(.register)
+        HightouchPush.identify(userId: "A")
+        HightouchPush.setJWT("test.payload.signature", forUserId: "A")
+        try answer(.intent)
+        try answer(.link)
+        XCTAssertEqual(HightouchPush.linkState, .linked(userId: "A", verified: true))
+
+        analytics.enabled = false
+        if wipe { HightouchPush.wipeData() } else { HightouchPush.logout() }
+        XCTAssertFalse(server.hasPending)
+        analytics.enabled = true
+        try answer(wipe ? .wipe : .logout)
+        XCTAssertFalse(server.hasPending)
+    }
+
+    func testEnablingAnalyticsResumesLogout() throws {
+        try queueRemovalWhileDisabled(wipe: false)
+        XCTAssertEqual(HightouchPush.linkState, .guest)
+    }
+
+    func testEnablingAnalyticsResumesWipeWithCollectionOff() throws {
+        try queueRemovalWhileDisabled(wipe: true)
+        XCTAssertEqual(HightouchPush.dataDeletionStatus, .confirmed)
+        XCTAssertFalse(HightouchPush.isDataCollectionEnabled)
+    }
+
     func testNoTokenEventsAndNoSecretsOnAnalyticsOrDiagnostics() throws {
         HightouchPush.initialize(analytics: analytics, config: config)
         HightouchPush.register(token: Data([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22]))
