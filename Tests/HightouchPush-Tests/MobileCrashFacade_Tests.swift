@@ -65,7 +65,7 @@ final class MobileCrashFacade_Tests: XCTestCase {
             }
             let registration = try f.server.take(.register)
             XCTAssertNotEqual(registration.credential.deviceId, legacyID, f.trace)
-            XCTAssertEqual(registration.fields["startPaused"] as? Bool, orphan ? nil : true, f.trace)
+            XCTAssertEqual(registration.fields["startLinkIntent"] as? Bool, orphan ? nil : true, f.trace)
             registration.reply(try f.server.apply(registration))
             f.engine.queue.sync {}
             // The marker commits before the asynchronous analytics handoff.

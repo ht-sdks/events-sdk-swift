@@ -29,9 +29,9 @@ final class MobileAPI_Tests: XCTestCase {
         // Pinned to the strict schemas and routing in hightouch @ 72c3159b.
         let fixtures: [(MobileOperation, String, String, [String: Any], String?)] = [
             (.register, "POST", "devices",
-             ["deviceId": device, "token": "01af", "platform": "ios", "startPaused": true,
+             ["deviceId": device, "token": "01af", "platform": "ios", "startLinkIntent": true,
               "metadata": ["osNotificationPermission": "not_determined", "os": "iOS"]],
-             #"{"deviceId":"\#(device)","metadata":{"os":"iOS","osNotificationPermission":"not_determined"},"platform":"ios","startPaused":true,"token":"01af"}"#),
+             #"{"deviceId":"\#(device)","metadata":{"os":"iOS","osNotificationPermission":"not_determined"},"platform":"ios","startLinkIntent":true,"token":"01af"}"#),
             (.token, "PUT", "devices/token",
              ["deviceId": device, "expectedTokenVersion": 5, "token": "ffee", "metadata": ["locale": "en_US"]],
              #"{"deviceId":"\#(device)","expectedTokenVersion":5,"metadata":{"locale":"en_US"},"token":"ffee"}"#),
@@ -126,7 +126,7 @@ final class MobileAPI_Tests: XCTestCase {
             "metadata": ["sdkVersion": "2", "timezone": "not/a/zone", "os": "a\n", "deviceModel": String(repeating: "🦉", count: 129)]
         ])
         XCTAssertEqual(register.bodyFields["metadata"] as? [String: String], ["sdkVersion": "2"])
-        XCTAssertNil(register.bodyFields["startPaused"])
+        XCTAssertNil(register.bodyFields["startLinkIntent"])
         XCTAssertFalse(String(reflecting: register).contains("abcd"))
     }
 
@@ -206,6 +206,10 @@ final class MobileAPI_Tests: XCTestCase {
         let bare = #"{"requestId":"\#(key)","outcome":"unchanged","data":{\#(snapshot)}}"#
         guard case .success(let read) = decode(200, bare, for: state) else { return XCTFail() }
         XCTAssertNil(read.receipt)
+        let current = bare.replacingOccurrences(of: #","guestPaused":true"#, with: "")
+        guard case .success(let deviceState) = decode(200, current, for: state) else { return XCTFail() }
+        XCTAssertNil(deviceState.snapshot?.guestPaused)
+        XCTAssertEqual(deviceState.snapshot?.providerStatus, "invalid")
         XCTAssertEqual(read.snapshot?.providerStatus, "invalid")
         let noop = #"{"requestId":"\#(app)","outcome":"unchanged","data":{\#(snapshot),"requestId":"\#(key)","outcome":"noop"}}"#
         guard case .success(let cancelled) = decode(200, noop, for: state) else { return XCTFail() }
@@ -245,6 +249,11 @@ final class MobileAPI_Tests: XCTestCase {
         let guest = #"{"requestId":"\#(key)","outcome":"unchanged","data":{"topicId":"\#(topic)","consentVersion":"v2","consentStatus":"subscribed","guestPaused":true,"source":"default"}}"#
         guard case .success(let value) = decode(200, guest, for: read) else { return XCTFail() }
         XCTAssertEqual(value.data["guestPaused"] as? Bool, true)
+        let current = guest.replacingOccurrences(of: #","guestPaused":true"#, with: "")
+        guard case .success(let preference) = decode(200, current, for: read) else { return XCTFail() }
+        XCTAssertNil(preference.data["guestPaused"])
+        let invalid = guest.replacingOccurrences(of: #""guestPaused":true"#, with: #""guestPaused":"yes""#)
+        guard case .ambiguous = decode(200, invalid, for: read) else { return XCTFail() }
         guard case .ambiguous = decode(200, accepted, for: read) else { return XCTFail() }
     }
 

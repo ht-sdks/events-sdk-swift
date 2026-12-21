@@ -145,10 +145,16 @@ public final class HightouchPush {
 
     private static func initInternal(analytics: Analytics, config: HightouchPushConfig) {
         let config = normalizeConfig(config)
+        _analytics?.onPushResume = nil
         _analytics = analytics
         _config = config
         _apnsToken = UserDefaults.standard.data(forKey: apnsTokenKey)
         let binding = configureMobile(analytics: analytics, config: config)
+        if binding.mobile, let engine = binding.engine {
+            analytics.onPushResume = { [weak engine] in
+                engine?.trigger(refreshAuth: false)
+            }
+        }
         _currentUserId = binding.key == nil ? analytics.userId : nil
         let plugin = analytics.find(pluginType: DeviceIdPlugin.self) ?? DeviceIdPlugin()
         plugin.bind(binding, legacyStore: deviceIdStore)

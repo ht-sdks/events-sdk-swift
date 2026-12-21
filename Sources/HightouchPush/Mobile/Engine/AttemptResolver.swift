@@ -43,6 +43,12 @@ extension MobileRecord {
         case .register, .token:
             guard let token = attempt.token, observed?.value == token else { return }
             if attempt.operation == .register && snapshot.tokenVersion != 1 { return }
+            // A sign-in registration already holds a link intent for this session.
+            if attempt.operation == .register, let session,
+               attempt.request.bodyFields["startLinkIntent"] as? Bool == true,
+               snapshot.linkState == "link_pending", snapshot.intentRequestId == attempt.key {
+                intent = Intent(sessionId: session.id, key: attempt.key, version: snapshot.linkVersion)
+            }
             if attempt.operation == .token {
                 guard receipt == attempt.key, let previous = attempt.expectedVersion,
                       snapshot.tokenVersion <= previous + 1 else { return }

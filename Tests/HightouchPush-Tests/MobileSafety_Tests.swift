@@ -67,7 +67,7 @@ final class MobileSafety_Tests: XCTestCase {
             f.engine.observe("bbbb", fromOS: true)
             let fresh = try f.answer(.register)
             XCTAssertNotEqual(fresh.credential.deviceId, old)
-            XCTAssertNil(fresh.fields["startPaused"])
+            XCTAssertNil(fresh.fields["startLinkIntent"])
             XCTAssertNotNil(f.record?.guestVersion)
             XCTAssertFalse(f.inFlight)
         }
@@ -299,7 +299,7 @@ final class MobileSafety_Tests: XCTestCase {
             let fresh = try f.answer(.register)
             XCTAssertNotEqual(fresh.credential.deviceId, first.credential.deviceId)
             XCTAssertNotEqual(fresh.credential.generation, first.credential.generation)
-            XCTAssertEqual(fresh.fields["startPaused"] as? Bool, true)
+            XCTAssertEqual(fresh.fields["startLinkIntent"] as? Bool, true)
             try f.answer(.intent)
             let link = try f.answer(.link)
             XCTAssertEqual(link.jwt, jwt)

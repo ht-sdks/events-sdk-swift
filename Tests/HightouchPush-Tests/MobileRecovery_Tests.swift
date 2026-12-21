@@ -308,7 +308,7 @@ final class MobileRecovery_Tests: XCTestCase {
         f.engine.observe("bbbb", fromOS: true)
         let fresh = try f.answer(.register)
         XCTAssertNotEqual(fresh.credential.deviceId, old)
-        XCTAssertEqual(fresh.fields["startPaused"] as? Bool, true)
+        XCTAssertEqual(fresh.fields["startLinkIntent"] as? Bool, true)
         try f.answer(.intent)
         try f.answer(.link)
         XCTAssertEqual(f.server.devices[fresh.credential.deviceId]?.user, "B")
@@ -428,7 +428,7 @@ final class MobileRecovery_Tests: XCTestCase {
         f.engine.observe("bbbb", fromOS: true)
         let registration = try f.answer(.register)
         XCTAssertEqual(registration.fields["token"] as? String, "bbbb")
-        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNil(registration.fields["startLinkIntent"])
         XCTAssertNotNil(f.record?.guestVersion)
         XCTAssertFalse(f.inFlight)
     }

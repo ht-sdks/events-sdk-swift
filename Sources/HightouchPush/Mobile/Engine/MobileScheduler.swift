@@ -144,7 +144,7 @@ struct MobileScheduler {
             if !r.omitMetadata.contains(fingerprint) { fields["metadata"] = metadata.fields }
             if op == .register {
                 fields["platform"] = "ios"
-                if r.session != nil { fields["startPaused"] = true }
+                if r.session != nil { fields["startLinkIntent"] = true }
             } else { fields["expectedTokenVersion"] = version }
         case .intent, .link, .logout, .wipe:
             fields["expectedLinkVersion"] = version

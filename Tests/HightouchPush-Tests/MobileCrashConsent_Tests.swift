@@ -127,7 +127,7 @@ final class MobileCrashConsent_Tests: XCTestCase {
                     f.engine.observe("aaaa", fromOS: true)
                     try f.settle([.register, .intent, .link])
                 }
-                XCTAssertEqual(f.server.history.first { $0.op == .register }?.fields["startPaused"] as? Bool, true, f.trace)
+                XCTAssertEqual(f.server.history.first { $0.op == .register }?.fields["startLinkIntent"] as? Bool, true, f.trace)
                 XCTAssertEqual(f.server.devices.values.first?.user, "A", f.trace)
                 XCTAssertNotNil(f.record?.confirmed, f.trace)
             }

@@ -193,8 +193,8 @@ final class ConsentCoordinator {
               let source = HightouchPushSubscription.Source(rawValue: sourceValue),
               let value = data["consentVersion"] as? String, !value.isEmpty else { return nil }
         var paused: Bool?
-        if case .guest = call.binding.subject {
-            guard let flag = data["guestPaused"], MobileRequest.isBoolean(flag) else { return nil }
+        if case .guest = call.binding.subject, let flag = data["guestPaused"] {
+            guard MobileRequest.isBoolean(flag) else { return nil }
             paused = flag as? Bool
         }
         let version = versions.issue(value, for: call.binding, now: call.now)
