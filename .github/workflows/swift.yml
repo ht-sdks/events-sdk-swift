@@ -69,6 +69,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: xcodebuild -scheme Hightouch-Package test -sdk watchsimulator -destination 'platform=watchOS Simulator,name=Apple Watch Series 10 (46mm)'
 
+  build_push_test_app:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: Examples/apps/PushTestApp
+    steps:
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: "26.3"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Generate PushTestApp
+        run: |
+          brew install xcodegen
+          cp Config.xcconfig.example Config.xcconfig
+          xcodegen generate
+      - name: Build app and notification service extension
+        run: |
+          xcodebuild -project PushTestApp.xcodeproj -scheme PushTestApp \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+
   build_and_test_examples:
     runs-on: macos-15
     steps:

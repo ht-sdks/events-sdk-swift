@@ -1,5 +1,14 @@
 // Copy this file to Config.xcconfig and fill in your values.
 // Config.xcconfig is gitignored and will not be committed.
-HIGHTOUCH_WRITE_KEY = YOUR_WRITE_KEY
-HIGHTOUCH_API_HOST = YOUR_API_HOST
-HIGHTOUCH_APP_ID = YOUR_APP_ID
+PUSH_TEST_BUNDLE_ID = io.hightouch.highgrounds
+HIGHTOUCH_WRITE_KEY =
+HIGHTOUCH_API_HOST =
+HIGHTOUCH_APP_ID =
+
+// Bare hosts only (no scheme or path). Clear both gateway hosts for SDK defaults.
+HIGHTOUCH_MOBILE_REGION = aws-us-east-1
+HIGHTOUCH_MOBILE_BASE_URL_HOST = cep-inapp-gateway.local.hightouch.dev
+HIGHTOUCH_MESSAGES_HOST = cep-inapp-gateway.local.hightouch.dev
+
+// Optional local test backend. Never put a signing key or JWT in this file.
+HIGHTOUCH_JWT_HOST = push-jwt.local.hightouch.dev
