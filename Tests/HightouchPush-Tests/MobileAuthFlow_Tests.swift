@@ -198,11 +198,95 @@ final class MobileAuthFlow_Tests: XCTestCase {
 
     private final class Provider: HightouchPushAuthDelegate {
         var observe: ((HightouchPushAuthFailure) -> Void)?
+        var request: ((HightouchPushJWTRequestReason) -> Void)?
         func hightouchPushJWT(forUserId userId: String, reason: HightouchPushJWTRequestReason) async -> String? {
+            request?(reason)
             if reason == .rejected(.expired) { return "new.payload.signature" }
             return nil
         }
         func hightouchPush(didFailAuthentication failure: HightouchPushAuthFailure) { observe?(failure) }
+    }
+
+    func testIdentifyAfterUnlockDoesNotDeferSignInToAnotherEnvironment() throws {
+        let next = try MobileEnvironment(appId: environment.appId, region: .awsUsEast2)
+        engine.configure(next, host: host)
+        let refused = expectation(description: "refused during decommission")
+        engine.identify("A", jwt: jwt) { result in
+            XCTAssertEqual(result, .unavailable(.deletionPending))
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 2)
+        try answer(.wipe)
+        XCTAssertNil(engine.view.record?.desired)
+        engine.observe("aabb", fromOS: true)
+        XCTAssertNil(try answer(.register).fields["startPaused"])
+        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+
+        let credentials = engine.runtime.credentials
+        engine.stop()
+        var locked = true
+        let records = MobileRecordStore { [directory] in
+            if locked { throw CocoaError(.fileReadNoPermission) }
+            return directory
+        }
+        engine = MobileSyncEngine(runtime: .init(records: records, credentials: credentials, client: api), host: host)
+        engine.configure(next, host: host)
+        XCTAssertEqual(engine.view.unavailable, .credentialStorage)
+        locked = false
+        let linked = expectation(description: "unlock before notification")
+        engine.identify("B", jwt: jwt) { result in
+            XCTAssertEqual(result, .linked(verified: true))
+            linked.fulfill()
+        }
+        try answer(.intent)
+        let call = try answer(.link)
+        XCTAssertEqual(call.fields["userId"] as? String, "B")
+        XCTAssertEqual(call.jwt, jwt)
+        wait(for: [linked], timeout: 2)
+    }
+
+    func testLateDelegateReceivesPendingErrorOnceWithoutPollingOnTokenObservations() throws {
+        try park()
+        let provider = Provider()
+        let notified = expectation(description: "late delegate")
+        notified.assertForOverFulfill = true
+        provider.observe = {
+            XCTAssertEqual($0.error, .missing)
+            XCTAssertEqual($0.disposition, .rejected)
+            XCTAssertTrue($0.deviceIsLinkPending)
+            notified.fulfill()
+        }
+        host.delegate = { provider }
+        engine.configure(environment, host: host)
+        wait(for: [notified], timeout: 2)
+        for fromOS in [false, true, false] {
+            engine.observe("1122334455667788", fromOS: fromOS)
+            XCTAssertNil(engine.queue.sync { engine.authRequest })
+        }
+        let requested = expectation(description: "foreground can request another token")
+        provider.request = {
+            XCTAssertEqual($0, .rejected(.missing))
+            requested.fulfill()
+        }
+        engine.trigger()
+        wait(for: [requested], timeout: 2)
+    }
+
+    func testMissingJWTOnlyRetriesUnauthenticatedOncePerLaunch() throws {
+        try park()
+        let runtime = MobileRuntime(records: engine.runtime.records, credentials: engine.runtime.credentials, client: api)
+        engine.stop()
+        engine = MobileSyncEngine(runtime: runtime, host: host)
+        engine.configure(environment, host: host)
+        let retry = try answer(.link, .failure(code: "jwt_missing", status: 401, retryAfter: nil))
+        XCTAssertNil(retry.jwt)
+        try answer(.state) // The replay could have committed before the rejection.
+        XCTAssertEqual(engine.view.record?.authBlock, .missing)
+        engine.trigger()
+        engine.configure(environment, host: host)
+        engine.observe("1122334455667788", fromOS: false)
+        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+        XCTAssertEqual(api.history.filter { $0.op == .link }.count, 2)
     }
 
     func testProviderRefreshesRejectedLinkWithSameKeyAndExplicitSubject() throws {

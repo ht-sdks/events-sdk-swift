@@ -67,6 +67,21 @@ final class JWTCache_Tests: XCTestCase {
         return "header.\(payload).signature"
     }
 
+    func testExpiryUsesInjectedClockForTheSixtySecondMargin() {
+        let now = Date(timeIntervalSince1970: 1_600_000_000)
+        let cache = JWTCache(queue: queue, now: { now })
+        let payload = Data("{\"exp\":1600000061}".utf8).base64EncodedString()
+        let jwt = "header.\(payload).signature"
+        let provider = Provider { _, _ in XCTFail("Not expiring yet"); return nil }
+        var current: String?
+        queue.sync {
+            cache.token(userId: "A", sessionId: "1", explicit: jwt, delegate: provider, reason: .initial) {
+                current = $0
+            }
+        }
+        XCTAssertEqual(current, jwt)
+    }
+
     func testChecksExpiryBeforeUseAndCoalescesRefresh() {
         let expiring = jwt(expiresIn: 30)
         let fresh = jwt(expiresIn: 3600)

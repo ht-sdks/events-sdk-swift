@@ -247,6 +247,32 @@ final class MobileScheduler_Tests: XCTestCase {
         XCTAssertNotEqual(try changed.attempt(.token, record).key, token.key)
     }
 
+    func testDeleteReplayRequiresMatchingVersionCancelAndReceiptLifetime() throws {
+        for operation in [MobileOperation.logout, .wipe] {
+            var record = f.guest
+            if operation == .logout { record.logout = .init(cancel: [f.intent: 0]) }
+            else { record.beginWipe(decommission: false) }
+            let first = try f.scheduler().attempt(operation, record)
+            record.attempts[operation] = first
+            record.attempts[operation]?.phase = .ready
+            let lifetime: TimeInterval = operation == .wipe ? 30 * 86400 : 86400
+            XCTAssertEqual(try f.scheduler(after: lifetime - 1).attempt(operation, record).key, first.key)
+            XCTAssertNotEqual(try f.scheduler(after: lifetime).attempt(operation, record).key, first.key)
+            if operation == .logout {
+                let other = mobileID()
+                record.logout?.cancel = [other: 0]
+                let replacement = try f.scheduler().attempt(operation, record)
+                XCTAssertNotEqual(replacement.key, first.key)
+                XCTAssertEqual(replacement.cancel, other)
+                record.logout?.cancel = [f.intent: 0]
+            }
+            record.applySnapshot(f.snapshot("link_pending", version: 1, seq: 2, intent: f.intent))
+            let advanced = try f.scheduler().attempt(operation, record)
+            XCTAssertNotEqual(advanced.key, first.key)
+            XCTAssertEqual(advanced.expectedVersion, 1)
+        }
+    }
+
     func testProbeDecisionTable() throws {
         let scheduler = f.scheduler()
         let register = try scheduler.attempt(.register, f.first)
