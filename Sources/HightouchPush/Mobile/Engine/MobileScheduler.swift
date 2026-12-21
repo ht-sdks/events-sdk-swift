@@ -105,8 +105,9 @@ struct MobileScheduler {
             return .write(.logout)
         }
         guard !r.retired else { return .idle }
-        if r.needsState && ready(.state) { return .probe(nil) }
+        if r.stateProbe == .unsubscribe && ready(.state) { return .probe(nil) }
         guard gate.open, !configurationBlocked else { return .idle }
+        if r.stateProbe == .ordinary && ready(.state) { return .probe(nil) }
         for op in [MobileOperation.register, .intent, .token, .link] {
             if let attempt = r.attempts[op], attempt.phase != .ready {
                 return ready(.state) ? .probe(op) : .idle

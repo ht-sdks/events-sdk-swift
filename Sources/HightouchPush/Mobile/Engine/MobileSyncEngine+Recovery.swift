@@ -19,7 +19,7 @@ extension MobileSyncEngine {
         }
         if op == .state && r.state == .unconfirmed && (code == "installation_invalid" || code == "device_occupied") {
             record?.logout?.probe = false
-            record?.needsState = false
+            record?.stateProbe = nil
             if attempt?.conflict == "device_occupied" || code == "device_occupied" {
                 replaceCollision()
             } else {

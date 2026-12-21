@@ -529,6 +529,40 @@ final class MobileRecovery_Tests: XCTestCase {
         }
     }
 
+    func testCollectionOffDefersBlockedInputProbeButPermitsGuestUnsubscribeProbe() throws {
+        let f = try RecoveryFixture()
+        try f.register()
+        let topic = mobileID()
+        let done = expectation(description: "stale guest version rejected")
+        f.engine.submit(.init(operation: .guestRead, pkid: nil, topicId: topic, status: nil,
+                              version: nil, jwt: nil)) { result in
+            guard case .loaded(let value) = result else { return XCTFail("Expected a version") }
+            f.engine.submit(.init(operation: .guestWrite, pkid: nil, topicId: topic, status: .unsubscribed,
+                                  version: value.version, jwt: nil)) { result in
+                XCTAssertEqual(result, .notGuest)
+                done.fulfill()
+            }
+        }
+        let read = try f.server.take(.guestRead)
+        f.inputs.collection = false
+        read.reply(.success(.init(outcome: "unchanged", warning: nil, snapshot: nil, receipt: nil, data: [
+            "topicId": topic, "consentStatus": "subscribed", "source": "default",
+            "guestPaused": false, "consentVersion": "v1"
+        ])))
+        try f.answer(.guestWrite, with: .failure(code: "stale_link", status: 409, retryAfter: nil))
+        try f.answer(.state)
+        wait(for: [done], timeout: 3)
+        var saved = try XCTUnwrap(f.record)
+        saved.blocked["blocked"] = "invalid_request"
+        try f.records.save(saved)
+        f.launch()
+        XCTAssertFalse(f.inFlight)
+        f.inputs.collection = true
+        f.engine.trigger()
+        try f.answer(.state)
+        XCTAssertFalse(f.inFlight)
+    }
+
     func testCollectionOffAllowsUnsubscribeAndVersionReadButDisabledAllowsNeither() throws {
         let f = try RecoveryFixture()
         try f.register()

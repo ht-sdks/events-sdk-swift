@@ -34,6 +34,7 @@ struct MobileAttempt: Codable {
 /// A credential or JWT must never become a member of this value.
 struct MobileRecord: Codable {
     enum State: String, Codable { case unconfirmed, confirmed, revoked, invalidated }
+    enum StateProbe: String, Codable { case ordinary, unsubscribe }
     struct Legacy: Codable {
         let deviceId: String
         var token: String?
@@ -95,7 +96,7 @@ struct MobileRecord: Codable {
     var blocked = [String: String]()
     var omitMetadata = Set<String>()
     var collision = false
-    var needsState = false
+    var stateProbe: StateProbe?
     var lastRegistrationSend: Date?
 
     var retired: Bool { state == .revoked || state == .invalidated }

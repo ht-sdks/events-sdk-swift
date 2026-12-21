@@ -86,8 +86,8 @@ extension MobileSyncEngine {
         let observed = r.observed?.hash
         let generation = r.generation
         let environment = r.environment
-        let safety = r.logout != nil || r.wipe != nil
-        let ordinary = action != nil && !safety && !r.needsState
+        let safety = r.logout != nil || r.wipe != nil || (action == .probe(nil) && r.stateProbe == .unsubscribe)
+        let ordinary = action != nil && !safety
         DispatchQueue.global().async { [weak self] in
             guard let self else { return }
             let allowed = self.queue.sync { () -> Bool in
@@ -142,7 +142,7 @@ extension MobileSyncEngine {
             }
             record?.applySnapshot(snapshot)
             if probe {
-                record?.needsState = false
+                record?.stateProbe = nil
                 record?.logout?.probe = false
                 if r.snapshot != snapshot && blockedProbe {
                     record?.blocked.removeAll()

@@ -172,9 +172,13 @@ final class MobileScheduler_Tests: XCTestCase {
         let attempt = try scheduler.attempt(.register, record)
         record.blocked[attempt.fingerprint] = "invalid_request"
         XCTAssertEqual(f.scheduler(after: 60).next(record), .idle)
-        record.needsState = true
+        record.stateProbe = .ordinary
         XCTAssertEqual(scheduler.next(record), .probe(nil))
-        record.needsState = false
+        XCTAssertEqual(f.scheduler(collection: false).next(record), .idle)
+        record.stateProbe = .unsubscribe
+        XCTAssertEqual(f.scheduler(collection: false).next(record), .probe(nil))
+        XCTAssertEqual(f.scheduler(enabled: false).next(record), .idle)
+        record.stateProbe = nil
         record.attempts[.register] = attempt
         XCTAssertEqual(scheduler.next(record), .probe(.register))
     }

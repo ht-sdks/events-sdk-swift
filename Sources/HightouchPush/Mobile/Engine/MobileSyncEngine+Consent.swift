@@ -110,7 +110,11 @@ extension MobileSyncEngine {
                 return invalidate(.invalidCredential)
             }
             if code == "stale_link" {
-                record?.needsState = true
+                if work.pool == .safety {
+                    record?.stateProbe = .unsubscribe
+                } else if record?.stateProbe == nil {
+                    record?.stateProbe = .ordinary
+                }
                 persist()
             }
             if status == 429 || status == 503 {

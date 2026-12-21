@@ -257,7 +257,7 @@ final class MobileSyncEngine: @unchecked Sendable {
                 print("[HightouchPush] Analytics and push identities differ; retaining the push session.")
             }
             if !current.blocked.isEmpty && !blockedProbe {
-                current.needsState = true
+                if current.stateProbe == nil { current.stateProbe = .ordinary }
                 blockedProbe = true
             }
         }
