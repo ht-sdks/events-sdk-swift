@@ -643,12 +643,13 @@ final class HightouchPushNotificationPermission_Tests: XCTestCase {
     }
 
     func testSystemReaderCompletesWithNilOutsideAnAppBundle() {
-        var results: [OsNotificationPermission?] = []
-
-        SystemNotificationPermissionReader().read { results.append($0) }
-
-        XCTAssertEqual(results.count, 1, "the SPM test runner is not an app bundle, so it completes at once")
-        XCTAssertNil(results.first ?? nil)
+        let done = expectation(description: "The SPM runner is not an app bundle")
+        done.assertForOverFulfill = true
+        SystemNotificationPermissionReader().read {
+            XCTAssertNil($0)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 0)
     }
 
     func testForegroundHeartbeatReportsAChangedPermissionOnce() {

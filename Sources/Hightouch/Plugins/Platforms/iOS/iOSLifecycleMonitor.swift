@@ -185,20 +185,43 @@ extension SegmentDestination: iOSLifecycle {
     }
 }
 
+/// Expiration and upload completion can race. Exactly one path owns the end call.
+private final class UploadBackgroundTask: @unchecked Sendable {
+    private let lock = NSLock()
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+    private var ended = false
+
+    func begin(_ application: UIApplication, task: URLSessionDataTask) {
+        let id = application.beginBackgroundTask { [self] in
+            task.cancel()
+            end(application)
+        }
+        let expired = lock.withLock {
+            identifier = id
+            return ended
+        }
+        if expired && id != .invalid { application.endBackgroundTask(id) }
+    }
+
+    func end(_ application: UIApplication) {
+        let id = lock.withLock {
+            defer { ended = true }
+            return ended ? UIBackgroundTaskIdentifier.invalid : identifier
+        }
+        if id != .invalid { application.endBackgroundTask(id) }
+    }
+}
+
 extension SegmentDestination.UploadTaskInfo {
     init(url: URL, task: URLSessionDataTask) {
         self.url = url
         self.task = task
         
         if let application = UIApplication.safeShared {
-            var taskIdentifier: UIBackgroundTaskIdentifier = .invalid
-            taskIdentifier = application.beginBackgroundTask {
-                task.cancel()
-                application.endBackgroundTask(taskIdentifier)
-            }
-            
+            let background = UploadBackgroundTask()
+            background.begin(application, task: task)
             self.cleanup = {
-                application.endBackgroundTask(taskIdentifier)
+                background.end(application)
             }
         }
     }
