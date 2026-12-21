@@ -1,8 +1,9 @@
 import XCTest
 @testable import HightouchPush
-import Hightouch
+@_spi(HightouchInternal) import Hightouch
 
 #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
+import CoreData
 
 final class MessagesMobileFence_Tests: XCTestCase {
     private final class Identity {
@@ -12,17 +13,24 @@ final class MessagesMobileFence_Tests: XCTestCase {
         var confirmedToken = "aabb"
         var generation = "install-1"
         var session = "session-1"
+        var afterNextFence: (() -> Void)?
 
         func fence(userId: String, token: String) -> String? {
             guard let confirmedUser, confirmedUser.utf8.elementsEqual(userId.utf8),
                   confirmedToken == token else { return nil }
-            return "\(generation):\(session):\(confirmedToken)"
+            let snapshot = "\(generation):\(session):\(confirmedToken)"
+            if let callback = afterNextFence {
+                afterNextFence = nil
+                callback()
+            }
+            return snapshot
         }
     }
 
     private let identity = Identity()
     private let suite = "MessagesMobileFence-\(UUID().uuidString)"
     private lazy var defaults = UserDefaults(suiteName: suite)!
+    private lazy var analytics = Analytics(configuration: Configuration(writeKey: suite))
     private var store: MessageStore!
     private var coordinator: MessagesSyncCoordinator!
 
@@ -30,7 +38,6 @@ final class MessagesMobileFence_Tests: XCTestCase {
         StubMessagesURLProtocol.reset()
         store = try makeStore()
         try replaceAllSync(store, [makeMessage(id: "cached")], owner: identity.owner)
-        let analytics = Analytics(configuration: Configuration(writeKey: suite))
         waitUntilStarted(analytics: analytics)
         let config = HightouchMessagesConfig()
         let client = MessagesHTTPClient(analytics: analytics, config: config, protocolClasses: [StubMessagesURLProtocol.self])
@@ -45,6 +52,7 @@ final class MessagesMobileFence_Tests: XCTestCase {
     override func tearDown() {
         StubMessagesURLProtocol.reset()
         defaults.removePersistentDomain(forName: suite)
+        UserDefaults.standard.removePersistentDomain(forName: "com.hightouch.storage.\(suite)")
         coordinator = nil
         store = nil
         super.tearDown()
@@ -122,6 +130,83 @@ final class MessagesMobileFence_Tests: XCTestCase {
         try sync(force: true)
         XCTAssertEqual(StubMessagesURLProtocol.requestCount, 1)
         assertCacheAndCooldownUntouched(owner: identity.owner)
+    }
+
+    func testClosingEitherGateDuringFetchDiscardsSuccessAndFailure() throws {
+        StubMessagesURLProtocol.onRequest = { [analytics] _ in analytics.dataCollectionEnabled = false }
+        let change = try sync(force: true)
+        XCTAssertTrue(change.removedIds.isEmpty)
+        assertCacheAndCooldownUntouched(owner: identity.owner)
+
+        analytics.dataCollectionEnabled = true
+        StubMessagesURLProtocol.enqueue(status: 401, body: Data())
+        StubMessagesURLProtocol.onRequest = { [analytics] _ in analytics.enabled = false }
+        try sync(force: true) // A stale HTTP error is an unchanged sync, not a failure.
+        XCTAssertEqual(StubMessagesURLProtocol.requestCount, 2)
+        assertCacheAndCooldownUntouched(owner: identity.owner)
+    }
+
+    private func assertDiscardedBeforeWrite(_ invalidate: @escaping () -> Void) throws {
+        let owner = identity.owner
+        let writer = store.writeContext
+        StubMessagesURLProtocol.onRequest = { [identity] _ in
+            // Let HTTP completion see a valid snapshot, then put the invalidation ahead
+            // of reconcile on the same serial writer. No sleeps or cross-queue waits.
+            identity.afterNextFence = { writer.perform { invalidate() } }
+        }
+        let result = try sync(force: true)
+        XCTAssertTrue(result.insertedIds.isEmpty && result.updatedIds.isEmpty && result.removedIds.isEmpty)
+        assertCacheAndCooldownUntouched(owner: owner)
+    }
+
+    func testSessionChangedBeforeQueuedWriteCannotClearCache() throws {
+        try assertDiscardedBeforeWrite { [identity] in identity.session = "session-2" }
+        XCTAssertEqual(identity.session, "session-2")
+        StubMessagesURLProtocol.onRequest = nil
+        XCTAssertEqual(try sync().removedIds, ["cached"])
+        XCTAssertEqual(StubMessagesURLProtocol.requestCount, 2)
+    }
+
+    func testFenceRestoredAtCompletionDoesNotTurnSkippedWriteIntoSuccessWithCooldown() throws {
+        let writer = store.writeContext
+        try assertDiscardedBeforeWrite { [identity] in
+            let original = identity.session
+            identity.session = "temporary-session"
+            identity.afterNextFence = {
+                XCTAssertFalse(writer.hasChanges, "Check the fence before staging any changes")
+                identity.session = original
+            }
+        }
+        XCTAssertEqual(identity.session, "session-1")
+    }
+
+    func testClosingEitherGateBeforeQueuedWriteCannotReplaceCache() throws {
+        StubMessagesURLProtocol.enqueue(status: 200, body: Data(#"{"messages":[{"messageId":"new"}]}"#.utf8))
+        try assertDiscardedBeforeWrite { [analytics] in analytics.dataCollectionEnabled = false }
+        XCTAssertFalse(analytics.dataCollectionEnabled)
+        analytics.dataCollectionEnabled = true
+        try assertDiscardedBeforeWrite { [analytics] in analytics.enabled = false }
+        XCTAssertFalse(analytics.enabled)
+        XCTAssertEqual(StubMessagesURLProtocol.requestCount, 2)
+    }
+
+    func testScopeLostWhileStagingDiscardsChangesBeforeSaveAndSkipsPruning() throws {
+        let other = MessageOwner(kind: .userId, id: "other")
+        try replaceAllSync(store, [makeMessage(id: "expired", expiresAt: .distantPast)], owner: other)
+        let writer = store.writeContext
+        let done = expectation(description: "staged replacement cancelled")
+        store.reconcile([try makeMessage(id: "new")], owner: identity.owner, maxStoredMessages: 1,
+                        isStillCurrent: { !writer.hasChanges }) { result in
+            if case .failure(is MessageStore.StaleReconciliation) = result {
+                XCTAssertFalse(writer.hasChanges)
+            } else {
+                XCTFail("Expected a stale reconciliation")
+            }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        assertCacheAndCooldownUntouched(owner: identity.owner)
+        XCTAssertEqual(totalRowCount(store), 2)
     }
 
     func testConfirmationDuringFetchQueuesNewSyncInsteadOfJoiningStaleOne() {

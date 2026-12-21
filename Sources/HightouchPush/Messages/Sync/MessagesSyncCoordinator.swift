@@ -133,7 +133,10 @@ final class MessagesSyncCoordinator {
         performFetch(scope: scope, updatesCooldown: updatesCooldown || !scope.isLegacy, retriesRemaining: 1)
     }
 
+    /// Also called on the Core Data writer. Read only the live gates and identity
+    /// snapshots here; don't synchronously dispatch back to the coordinator.
     private func isCurrent(_ scope: Scope) -> Bool {
+        guard analytics.enabled, analytics.dataCollectionEnabled else { return false }
         if !scope.isLegacy {
             guard let owner = ownerProvider(analytics), owner.kind == .userId,
                   owner.id.utf8.elementsEqual(scope.owner.id.utf8),
@@ -143,7 +146,7 @@ final class MessagesSyncCoordinator {
     }
 
     private func performFetch(scope: Scope, updatesCooldown: Bool, retriesRemaining: Int) {
-        guard analytics.enabled, analytics.dataCollectionEnabled, isCurrent(scope) else {
+        guard isCurrent(scope) else {
             finish(.success(HightouchMessagesChange()))
             return
         }
@@ -194,9 +197,11 @@ final class MessagesSyncCoordinator {
 
         // The server still returns dismissed messages; a closure so the log is read on the write
         // queue, in order with dismissals' deletes.
-        store.reconcile(response.messages, owner: scope.owner, maxStoredMessages: config.maxStoredMessages, suppressing: {
-            HightouchMessages.dismissedIds(owner: scope.owner)
-        }) { [weak self] result in
+        store.reconcile(
+            response.messages, owner: scope.owner, maxStoredMessages: config.maxStoredMessages,
+            isStillCurrent: { [weak self] in self?.isCurrent(scope) == true },
+            suppressing: { HightouchMessages.dismissedIds(owner: scope.owner) }
+        ) { [weak self] result in
             guard let self = self else { return }
             guard self.isCurrent(scope) else {
                 self.finish(.success(HightouchMessagesChange()))
@@ -218,6 +223,9 @@ final class MessagesSyncCoordinator {
                     HightouchMessages.notifyChange(change)
                 }
                 self.finish(.success(change))
+            case .failure(is MessageStore.StaleReconciliation):
+                // The gate may already have reopened. A skipped write never counts as a sync.
+                self.finish(.success(HightouchMessagesChange()))
             case .failure(let error):
                 self.analytics.reportInternalError(error)
                 self.finish(.failure(error))

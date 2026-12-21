@@ -15,29 +15,43 @@ extension MessageStore {
     /// Keeps each `IN` clause under SQLite's bound-variable limit (as low as 999 on older builds).
     private static let upsertChunkSize = 200
 
+    /// Distinct from a successful no-change sync, which would start the cooldown.
+    struct StaleReconciliation: Error {}
+
     /// Applies a fetched server set for `owner` in one write: replaces `owner`'s rows (capped at
     /// `maxStoredMessages`), prunes expired rows, then evicts other owners' oldest rows until the
     /// store is under the cap. The outcome is every change to `owner`'s rows; messages already
     /// expired at `now` are dropped first, so their rows show up in `removedIds`.
-    /// `completion` runs on the write queue.
+    /// `isStillCurrent` and `completion` run on the write queue. The predicate must read
+    /// snapshots directly, without waiting on a queue that could be waiting for this write.
     func reconcile(
         _ messages: [HightouchMessage],
         owner: MessageOwner,
         maxStoredMessages: Int,
         now: Date = Date(),
+        isStillCurrent: @escaping () -> Bool = { true },
         suppressing suppressedIds: @escaping () -> Set<String> = { [] },
         completion: ((Result<UpsertOutcome, Error>) -> Void)?
     ) {
         writeContext.perform {
+            func validate() throws {
+                guard isStillCurrent() else { throw StaleReconciliation() }
+            }
+
             do {
                 let unexpired = messages.filter { $0.expiresAt.map { $0 > now } ?? true }
+                let suppressed = suppressedIds()
+                try validate()
                 let outcome = try self.replaceAllInWriteContext(
-                    unexpired, owner: owner, limit: maxStoredMessages, now: now, suppressed: suppressedIds()
+                    unexpired, owner: owner, limit: maxStoredMessages, now: now, suppressed: suppressed, validate: validate
                 )
+                // Batch deletes commit immediately, independently of the context's save.
+                try validate()
                 _ = try self.executeBatchDelete(matching: MessageStore.expiredPredicate(asOf: now))
                 self.writeContext.reset()
                 // `owner` already fits under the cap, so only other owners' rows are evicted.
-                _ = try self.enforceLimitInWriteContext(maxStoredMessages: maxStoredMessages, preserving: owner)
+                try validate()
+                _ = try self.enforceLimitInWriteContext(maxStoredMessages: maxStoredMessages, preserving: owner, validate: validate)
                 completion?(.success(outcome))
             } catch {
                 self.writeContext.reset()
@@ -82,7 +96,8 @@ extension MessageStore {
         owner: MessageOwner,
         limit: Int?,
         now: Date,
-        suppressed: Set<String>
+        suppressed: Set<String>,
+        validate: () throws -> Void = {}
     ) throws -> UpsertOutcome {
         defer { writeContext.reset() }
 
@@ -165,9 +180,10 @@ extension MessageStore {
             writeContext.delete(entity)
         }
 
-        // The uniqueness constraint is only a backstop; the trump merge policy keeps a
-        // collision from failing the save.
+        // A large response can take time to stage. Reset discards all pending changes
+        // if the scope became stale while processing the chunks.
         if writeContext.hasChanges {
+            try validate()
             try writeContext.save()
         }
         return UpsertOutcome(
@@ -179,7 +195,9 @@ extension MessageStore {
     }
 
     /// Must run inside `writeContext.perform`.
-    private func enforceLimitInWriteContext(maxStoredMessages: Int, preserving owner: MessageOwner?) throws -> Int {
+    private func enforceLimitInWriteContext(
+        maxStoredMessages: Int, preserving owner: MessageOwner?, validate: () throws -> Void = {}
+    ) throws -> Int {
         defer { writeContext.reset() }
         guard maxStoredMessages >= 0 else { return 0 }
 
@@ -202,6 +220,7 @@ extension MessageStore {
             writeContext.delete(entity)
         }
         if writeContext.hasChanges {
+            try validate()
             try writeContext.save()
         }
         return oldest.count
