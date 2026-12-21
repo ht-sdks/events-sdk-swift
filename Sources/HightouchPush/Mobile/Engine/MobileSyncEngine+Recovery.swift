@@ -50,7 +50,7 @@ extension MobileSyncEngine {
                 return // The first write may already have committed. Probe again.
             }
             record?.attempts[.link]?.phase = .ready
-            return rejectLink(error, jwt: jwt, key: attempt.key)
+            return rejectLink(error, key: attempt.key)
         }
         switch code {
         case "stale_link", "stale_token", "idempotency_conflict", "device_occupied":

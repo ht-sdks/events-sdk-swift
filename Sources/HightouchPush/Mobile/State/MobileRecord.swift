@@ -23,6 +23,7 @@ struct MobileAttempt: Codable {
     var token: String?
     var metadataHash: String?
     var expectedVersion: Int?
+    var expectedTokenResult: Int?
     var cancel: String?
     var conflict: String?
     var operation: MobileOperation { request.operation }
@@ -80,6 +81,9 @@ struct MobileRecord: Codable {
     var snapshot: MobileSnapshot?
     var link: Link?
     var intent: Intent?
+    // A probe can find no receipt before a late intent commits. If a switch
+    // replaces that attempt, retain its cancellation key until the version moves.
+    var outstandingIntents = [String: Int]()
     var logout: Logout?
     var wipe: Wipe?
     var deletion = HightouchPushDataDeletionStatus.notRequested
@@ -99,7 +103,8 @@ struct MobileRecord: Codable {
     var confirmed: Link? { link?.sessionId == session?.id ? link : nil }
     var guestVersion: Int? {
         guard state == .confirmed, snapshot?.linkState == "guest", desired == nil,
-              logout == nil, wipe == nil, intent == nil, attempts[.intent] == nil else { return nil }
+              logout == nil, wipe == nil, intent == nil, attempts[.intent] == nil,
+              outstandingIntents.isEmpty else { return nil }
         return snapshot?.linkVersion
     }
 
@@ -113,9 +118,11 @@ struct MobileRecord: Codable {
             intent = nil
         }
         guard wipe == nil, !retired else { return }
-        guard session != nil || logout != nil || intent != nil || attempts[.intent] != nil ||
+        guard session != nil || logout != nil || intent != nil || attempts[.intent] != nil || !outstandingIntents.isEmpty ||
                 (snapshot != nil && snapshot?.linkState != "guest") else { return }
         var barrier = logout ?? Logout()
+        barrier.cancel.merge(outstandingIntents) { _, version in version }
+        outstandingIntents.removeAll()
         if let intent { barrier.cancel[intent.key] = intent.version - 1 }
         if let pending = attempts[.intent] { barrier.cancel[pending.key] = pending.expectedVersion }
         if attempts.values.contains(where: { $0.phase != .ready }) { barrier.probe = true }
@@ -140,6 +147,7 @@ struct MobileRecord: Codable {
     mutating func applySnapshot(_ next: MobileSnapshot) {
         guard next.deviceId == deviceId, next.stateSeq > (snapshot?.stateSeq ?? 0) else { return }
         snapshot = next
+        outstandingIntents = outstandingIntents.filter { $0.value >= next.linkVersion }
         if next.linkState != "linked" || next.linkRequestId != link?.key { link = nil }
         if next.linkState != "link_pending" || next.intentRequestId != intent?.key { intent = nil }
         if next.tokenVersion != acknowledged?.version { acknowledged = nil }

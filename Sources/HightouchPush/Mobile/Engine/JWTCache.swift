@@ -67,11 +67,13 @@ final class JWTCache {
         return parts.count == 3 && parts.allSatisfy { !$0.isEmpty }
     }
 
-    func reset() {
+    func reset(keepingTokens: Bool = false) {
         let requests = pending.values
         pending.removeAll()
-        tokens.removeAll()
-        mismatches.removeAll()
+        if !keepingTokens {
+            tokens.removeAll()
+            mismatches.removeAll()
+        }
         for request in requests { request.complete(nil) }
     }
 

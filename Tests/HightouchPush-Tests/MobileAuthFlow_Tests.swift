@@ -80,6 +80,59 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertNil(link.jwt)
     }
 
+    func testSwitchThenLogoutCancelsBothUnresolvedIntentKeys() throws {
+        engine.identify("A")
+        let first = try api.take(.intent)
+        engine.identify("B")
+        try answer(.state)
+        let second = try api.take(.intent)
+        engine.logout()
+        try answer(.state)
+        let cancels = try [answer(.logout), answer(.logout)].map {
+            try $0.wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent")
+        }
+        XCTAssertEqual(Set(cancels), Set([first.key, second.key]))
+        for late in [first, second] {
+            guard case .failure("stale_link", 409, _) = try api.apply(late) else {
+                return XCTFail("A late request could still attach")
+            }
+        }
+        XCTAssertNotNil(engine.view.record?.guestVersion)
+    }
+
+    func testCredentialResetDuringSessionDoesNotSendOrReplayIdentity() throws {
+        let id = engine.view.deviceId
+        try engine.runtime.credentials.delete(environment.key)
+        let ended = expectation(description: "invalidation ends sign-in")
+        engine.identify("A", jwt: jwt) { _ in ended.fulfill() }
+        wait(for: [ended], timeout: 3)
+        XCTAssertEqual(engine.queue.sync { engine.view.record?.state }, .invalidated)
+        XCTAssertNil(engine.view.record?.session)
+        engine.observe("1122334455667788", fromOS: false)
+        XCTAssertNil(engine.view.deviceId)
+        engine.observe("1122334455667788", fromOS: true)
+        let registration = try answer(.register)
+        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNotEqual(engine.view.deviceId, id)
+        XCTAssertNotNil(engine.view.record?.guestVersion)
+    }
+
+    func testUnrecognizedInstallationReenrollsAsGuestOnlyOnFreshCallback() throws {
+        let old = engine.view.deviceId
+        engine.identify("A", jwt: jwt)
+        try answer(.intent, .failure(code: "installation_invalid", status: 401, retryAfter: nil))
+        XCTAssertNil(engine.view.record?.session)
+        XCTAssertNil(try engine.runtime.credentials.read(environment.key))
+        engine.trigger()
+        engine.observe("1122334455667788", fromOS: false)
+        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+        engine.observe("1122334455667788", fromOS: true)
+        let registration = try answer(.register)
+        XCTAssertNotEqual(registration.credential.deviceId, old)
+        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNotNil(engine.view.record?.guestVersion)
+    }
+
     func testSetterResumesExistingIntentAndDoesNotPersistJWTOrSecret() throws {
         try park()
         engine.setJWT(jwt, userId: "wrong")
@@ -164,6 +217,25 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertEqual(retry.jwt, "new.payload.signature")
         XCTAssertEqual(retry.fields["userId"] as? String, " A ")
         XCTAssertEqual(engine.view.record?.confirmed?.verified, true)
+    }
+
+    func testConsentJWTRefreshPreservesVersionAndChoice() throws {
+        let provider = Provider()
+        host.delegate = { provider }
+        engine.configure(environment, host: host)
+        let saved = expectation(description: "saved after refresh")
+        let choice = ConsentRequest(operation: .profileWrite, pkid: "A", topicId: mobileID(),
+                                    status: .unsubscribed, version: .init(external: "screen-version"), jwt: jwt)
+        engine.submit(choice) { result in
+            XCTAssertEqual(result, .savedUnverified(warning: nil))
+            saved.fulfill()
+        }
+        let first = try answer(.profileWrite, .failure(code: "jwt_expired", status: 401, retryAfter: nil))
+        let retry = try answer(.profileWrite, .success(.init(outcome: "accepted", warning: nil, snapshot: nil, receipt: nil, data: [:])))
+        XCTAssertEqual(first.request.body, retry.request.body)
+        XCTAssertEqual(retry.jwt, "new.payload.signature")
+        XCTAssertEqual(retry.fields["expectedConsentVersion"] as? String, "screen-version")
+        wait(for: [saved], timeout: 3)
     }
 
     func testWarningIsAcceptedAndDelegateGetsDispositionOnMain() throws {

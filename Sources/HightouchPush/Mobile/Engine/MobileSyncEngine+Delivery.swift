@@ -62,6 +62,7 @@ extension MobileSyncEngine {
         do {
             let attempt = try plan.attempt(operation, r)
             r.attempts[operation] = attempt
+            if operation == .intent { r.outstandingIntents[attempt.key] = attempt.expectedVersion }
             if operation == .register { r.lastRegistrationSend = attempt.lastSent }
             record = r
             guard persist() else { return }
@@ -90,7 +91,7 @@ extension MobileSyncEngine {
         DispatchQueue.global().async { [weak self] in
             guard let self else { return }
             let allowed = self.queue.sync { () -> Bool in
-                guard self.flight == id, let live = self.record else { return false }
+                guard self.flight == id, let live = self.record, self.verifyCredential() else { return false }
                 let gate = self.host.gate()
                 guard live.generation == generation, live.environment.key == environment.key,
                       gate.enabled, (!ordinary || (gate.open && live.revision == revision && live.observed?.hash == observed)),
@@ -154,6 +155,12 @@ extension MobileSyncEngine {
             }
         }
         guard unavailable == nil, persist() else { return }
+        if operation == .link, case .success(let envelope) = response,
+           let link = record?.confirmed, link.key == attempt?.key, let session = record?.session {
+            let warning = envelope.warning.flatMap(HightouchPushJWTError.init(rawValue:))
+            if let warning { notifyAuth(session.userId, warning, .link, .acceptedWithWarning) }
+            settle(.linked(verified: link.verified, warning: warning))
+        }
         if r.acknowledged?.time != record?.acknowledged?.time || r.link?.key != record?.link?.key && record?.link != nil {
             DispatchQueue.main.async { [host] in host.identityChanged() }
         }
@@ -171,16 +178,11 @@ extension MobileSyncEngine {
         case .complete:
             retries[operation] = nil
             record?.completeAttempt(attempt, now: runtime.now(), receipt: envelope.receipt)
-            if operation == .link, let link = record?.confirmed, let session = record?.session {
-                let warning = envelope.warning.flatMap(HightouchPushJWTError.init(rawValue:))
-                if let warning { notifyAuth(session.userId, warning, .link, .acceptedWithWarning) }
-                settle(.linked(verified: link.verified, warning: warning))
-            }
         case .replay:
             record?.attempts[operation]?.phase = .ready
             if let rejected = attempt.rejected, attempt.sessionId == current.session?.id {
                 record?.attempts[operation]?.rejected = nil
-                rejectLink(rejected, jwt: nil, key: attempt.key)
+                rejectLink(rejected, key: attempt.key)
             } else if !probe {
                 record?.attempts[operation]?.phase = .uncertain
                 backoff(operation)

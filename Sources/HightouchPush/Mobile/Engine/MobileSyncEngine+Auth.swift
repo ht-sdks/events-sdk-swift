@@ -2,48 +2,22 @@ import Foundation
 
 extension MobileSyncEngine {
     func identify(_ userId: String, jwt: String? = nil, completion: Completion? = nil) {
-        guard validMobileUser(userId) else { return completion?(.unavailable(.invalidUserId)) ?? () }
-        if let jwt, !JWTCache.valid(jwt) { return completion?(.authenticationFailed(.invalid)) ?? () }
+        guard validMobileUser(userId) else { completion?(.unavailable(.invalidUserId)); return }
+        if let jwt, !JWTCache.valid(jwt) { completion?(.authenticationFailed(.invalid)); return }
         queue.sync {
-            if !initialized || unavailable != nil { wake() }
-            guard var r = record, unavailable == nil, r.wipe?.decommission != true else {
-                completion?(.unavailable(unavailable ?? .deletionPending))
+            guard initialized, unavailable == nil, record?.wipe?.decommission != true else {
+                if target != nil {
+                    deferredInputs.append { _ = $0.applyIdentity(userId, jwt: jwt) }
+                }
+                let reason = unavailable ?? .deletionPending
+                wake()
+                completion?(.unavailable(reason))
                 return
             }
-            if r.desired?.matches(userId) != true {
-                resetAuth()
-                r.revision += 1
-                let fresh = MobileSession(userId: userId)
-                if r.wipe != nil { r.wipe?.queued = fresh }
-                else { r.session = fresh }
-                r.link = nil
-                r.intent = nil
-                r.authBlock = nil
-                // Never continue a superseded link. A pending intent remains
-                // evidence until a probe or a newer intent supersedes it.
-                r.attempts[.link] = nil
-                if r.attempts[.intent]?.phase == .ready { r.attempts[.intent] = nil }
-                if flight != nil && r.wipe == nil && r.logout == nil { cancelFlight() }
+            guard let r = applyIdentity(userId, jwt: jwt) else {
+                completion?(.authenticationFailed(.subjectMismatch))
+                return
             }
-            guard let session = r.desired else { return }
-            if let jwt {
-                cache.set(jwt, userId: userId, sessionId: session.id)
-                guard cache.current(userId: userId, sessionId: session.id) == jwt else {
-                    completion?(.authenticationFailed(.subjectMismatch))
-                    return
-                }
-                r.authBlock = nil
-                if r.confirmed?.verified == false && !tried.contains(mobileHash(Data(jwt.utf8))) {
-                    r.link = nil
-                    r.revision += 1
-                }
-            }
-            for op in [MobileOperation.intent, .link] {
-                let key = scheduler.fingerprint(op, r)
-                r.blocked[key] = nil
-                r.conflicts[key] = nil
-            }
-            record = r
             if let completion { waiters.append(completion) }
             guard persist() else { return }
             if let link = r.confirmed { settle(.linked(verified: link.verified)) }
@@ -54,12 +28,58 @@ extension MobileSyncEngine {
         }
     }
 
+    private func applyIdentity(_ userId: String, jwt: String?) -> MobileRecord? {
+        guard var r = record else { return nil }
+        if r.desired?.matches(userId) != true {
+            resetAuth()
+            r.revision += 1
+            let fresh = MobileSession(userId: userId)
+            if r.wipe != nil { r.wipe?.queued = fresh }
+            else { r.session = fresh }
+            r.link = nil
+            r.intent = nil
+            r.authBlock = nil
+            // Never continue a superseded link. Keep the intent as evidence.
+            r.attempts[.link] = nil
+            if r.attempts[.intent]?.phase == .ready { r.attempts[.intent] = nil }
+            if flight != nil && r.wipe == nil && r.logout == nil { cancelFlight() }
+        }
+        if let jwt, let session = r.desired {
+            // A setter can synchronously finish a provider request and
+            // journal a link. Do not overwrite that journal with `r`.
+            record = r
+            cache.set(jwt, userId: userId, sessionId: session.id)
+            if let live = record { r = live }
+            guard cache.current(userId: userId, sessionId: session.id) == jwt else { return nil }
+            if let key = r.attempts[.link]?.key, !tried.contains(mobileHash(Data(jwt.utf8))) {
+                authRequests.remove(key)
+            }
+            r.authBlock = nil
+            if r.confirmed?.verified == false && !tried.contains(mobileHash(Data(jwt.utf8))) {
+                r.link = nil
+                r.revision += 1
+            }
+        }
+        for op in [MobileOperation.intent, .link] {
+            let key = scheduler.fingerprint(op, r)
+            r.blocked[key] = nil
+            r.conflicts[key] = nil
+        }
+        record = r
+        return r
+    }
+
     func setJWT(_ jwt: String, userId: String) {
         guard JWTCache.valid(jwt) else { return }
         input { engine in
             guard let session = engine.record?.desired, session.matches(userId) else { return }
             engine.cache.set(jwt, userId: userId, sessionId: session.id)
-            if engine.cache.current(userId: userId, sessionId: session.id) == jwt { engine.record?.authBlock = nil }
+            if engine.cache.current(userId: userId, sessionId: session.id) == jwt {
+                if let key = engine.record?.attempts[.link]?.key, !engine.tried.contains(mobileHash(Data(jwt.utf8))) {
+                    engine.authRequests.remove(key)
+                }
+                engine.record?.authBlock = nil
+            }
         }
     }
 
@@ -77,7 +97,7 @@ extension MobileSyncEngine {
         }
     }
 
-    func rejectLink(_ error: HightouchPushJWTError, jwt: String?, key: String) {
+    func rejectLink(_ error: HightouchPushJWTError, key: String) {
         guard let session = record?.session else { return }
         record?.authBlock = error
         guard authRequests.insert(key).inserted else {

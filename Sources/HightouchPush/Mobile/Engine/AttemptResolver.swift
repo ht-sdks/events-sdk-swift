@@ -46,6 +46,7 @@ extension MobileRecord {
             if attempt.operation == .token {
                 guard receipt == attempt.key, let previous = attempt.expectedVersion,
                       snapshot.tokenVersion <= previous + 1 else { return }
+                if let expected = attempt.expectedTokenResult, expected != snapshot.tokenVersion { return }
             }
             acknowledged = Acknowledgement(hash: mobileHash(Data(token.utf8)), suffix: String(token.suffix(4)),
                                            metadataHash: attempt.metadataHash, version: snapshot.tokenVersion, time: now)

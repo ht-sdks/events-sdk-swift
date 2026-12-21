@@ -52,6 +52,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var dirty = false
     var initialized = false
     var deferredInputs = [(MobileSyncEngine) -> Void]()
+    private var pendingSafety: MobileOperation?
     var waiters = [Completion]()
     var task: MobileCancellable?
     var flight: String?
@@ -68,6 +69,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var requestedToken = false
     var blockedProbe = false
     var pendingConsent = [ConsentWork]()
+    var consentEpoch = 0
     let consent = ConsentCoordinator()
     lazy var cache = JWTCache(queue: queue)
     private let lock = NSLock()
@@ -106,6 +108,7 @@ final class MobileSyncEngine: @unchecked Sendable {
             resetAuth(clearCache: changed)
             if changed {
                 deferredInputs.removeAll()
+                pendingSafety = nil // decommission supersedes either safety intent
                 configurationBlock = nil
             }
             self.host = host
@@ -135,6 +138,31 @@ final class MobileSyncEngine: @unchecked Sendable {
         }
     }
 
+    /// A Keychain reset can occur without a process restart. Never rely on
+    /// the in-memory secret once its persistent counterpart disappears.
+    func verifyCredential() -> Bool {
+        guard let credential, let r = record else { return false }
+        do {
+            let stored = try runtime.credentials.read(r.environment.key)
+            if stored == credential { return true }
+            if stored == nil && r.wipe == nil {
+                self.credential = nil
+                cancelFlight()
+                invalidate(.credentialLost)
+                drive()
+                return false
+            }
+            if r.wipe != nil {
+                record?.deletion = .failed("credential_lost")
+                if persist() { notifyDeletion(.failed("credential_lost")) }
+            }
+        } catch {
+            // Not readable is different from missing; retain the obligation.
+        }
+        storageUnavailable()
+        return false
+    }
+
     func wake() {
         parked.removeAll()
         retries.removeAll()
@@ -152,6 +180,14 @@ final class MobileSyncEngine: @unchecked Sendable {
         }
         if legacy { publish(); return }
         if record?.wipe?.decommission != true {
+            if let safety = pendingSafety, let current = record {
+                if safety == .wipe { record?.beginWipe(decommission: false) }
+                else { record?.beginLogout() }
+                let key = scheduler.fingerprint(safety, current)
+                record?.blocked[key] = nil
+                record?.conflicts[key] = nil
+                pendingSafety = nil
+            }
             let pending = deferredInputs
             deferredInputs.removeAll()
             for input in pending { input(self) }
@@ -216,8 +252,8 @@ final class MobileSyncEngine: @unchecked Sendable {
             if let token = host.cachedToken(), current.observed?.launch != runtime.launch {
                 current.observed = .init(value: token)
             }
-            if old != nil && current.session?.userId.utf8.elementsEqual((host.analyticsUser() ?? "").utf8) != true,
-               current.session != nil || host.analyticsUser() != nil {
+            let user = host.analyticsUser()
+            if old != nil, current.session.map({ Data($0.userId.utf8) }) != user.map({ Data($0.utf8) }) {
                 print("[HightouchPush] Analytics and push identities differ; retaining the push session.")
             }
             if !current.blocked.isEmpty && !blockedProbe {
@@ -262,9 +298,10 @@ final class MobileSyncEngine: @unchecked Sendable {
 
     func storageUnavailable() {
         unavailable = .credentialStorage
+        settle(.unavailable(.credentialStorage))
+        resetAuth()
         cancelFlight()
         publish()
-        settle(.unavailable(.credentialStorage))
         report("credential_storage")
     }
 
@@ -313,20 +350,10 @@ final class MobileSyncEngine: @unchecked Sendable {
 
     func logout(wipe: Bool = false) {
         queue.sync {
-            cancelFlight()
             resetAuth()
-            deferredInputs.append { engine in
-                if wipe {
-                    engine.record?.beginWipe(decommission: false)
-                } else {
-                    engine.record?.beginLogout()
-                }
-                if let record = engine.record {
-                    let key = engine.scheduler.fingerprint(wipe ? .wipe : .logout, record)
-                    engine.record?.blocked[key] = nil
-                    engine.record?.conflicts[key] = nil
-                }
-            }
+            cancelFlight()
+            deferredInputs.removeAll() // release any JWT supplied while locked
+            if pendingSafety != .wipe { pendingSafety = wipe ? .wipe : .logout }
             wake()
         }
     }
@@ -343,16 +370,13 @@ final class MobileSyncEngine: @unchecked Sendable {
 
     func resetAuth(clearCache: Bool = true) {
         authRequest = nil
-        authRequests.removeAll()
-        if clearCache {
-            tried.removeAll()
-            cache.reset()
-        }
-        settle(.superseded)
+        if clearCache { authRequests.removeAll() }
+        consentEpoch += 1
         consent.invalidate()
-        let pending = pendingConsent
         pendingConsent.removeAll()
-        pending.forEach { $0.complete(.failure(code: "superseded", status: 400, retryAfter: nil)) }
+        if clearCache { tried.removeAll() }
+        cache.reset(keepingTokens: !clearCache)
+        settle(.superseded)
     }
 
     func settle(_ result: HightouchPushIdentifyResult) {

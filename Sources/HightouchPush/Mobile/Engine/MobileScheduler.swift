@@ -161,9 +161,12 @@ struct MobileScheduler {
             return old
         }
         let request = try MobileRequest(operation: op, key: mobileID(), fields: fields)
+        let expectedTokenResult = op == .token ? r.acknowledged.map {
+            $0.version + ($0.hash == r.observed?.hash ? 0 : 1)
+        } : nil
         return MobileAttempt(request: request, generation: r.generation, sessionId: r.session?.id,
                              fingerprint: fingerprint, created: now, lastSent: now,
                              token: fields["token"] as? String, metadataHash: metadata.hash,
-                             expectedVersion: version, cancel: cancel)
+                             expectedVersion: version, expectedTokenResult: expectedTokenResult, cancel: cancel)
     }
 }

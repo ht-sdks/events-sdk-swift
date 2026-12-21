@@ -2,6 +2,7 @@ import Foundation
 
 extension MobileSyncEngine {
     struct ConsentWork {
+        let epoch: Int
         let request: MobileRequest
         let context: ConsentContext
         let cache: JWTCache
@@ -21,7 +22,8 @@ extension MobileSyncEngine {
             if let error = self.unavailable { return completion(.unavailable(error)) }
             let gate = self.host.gate()
             guard gate.enabled else { return completion(.unavailable(.sdkDisabled)) }
-            guard gate.collection || request.status != .subscribed else {
+            guard gate.collection || (request.status != .subscribed &&
+                (request.operation != .profileRead || request.intentOnly)) else {
                 return completion(.unavailable(.dataCollectionDisabled))
             }
             if let jwt = request.jwt, !JWTCache.valid(jwt) { return completion(.authenticationFailed(.invalid)) }
@@ -36,7 +38,7 @@ extension MobileSyncEngine {
             let tokens = shared ? self.cache : JWTCache(queue: self.queue)
             self.consent.submit(request, context: context, send: { [weak self] wire, jwt, finish in
                 guard let self else { return }
-                let work = ConsentWork(request: wire, context: context, cache: tokens, user: request.pkid,
+                let work = ConsentWork(epoch: self.consentEpoch, request: wire, context: context, cache: tokens, user: request.pkid,
                                        complete: finish, token: jwt)
                 self.authorize(work, reason: .initial)
             }, completion: completion)
@@ -47,14 +49,15 @@ extension MobileSyncEngine {
         guard gate.enabled, record?.logout == nil, record?.wipe == nil else { return false }
         let fields = request.bodyFields
         if let link = fields["expectedLinkVersion"] as? Int, record?.guestVersion != link { return false }
-        return gate.collection || fields["consentStatus"] as? String != "subscribed"
+        return gate.collection || (fields["consentStatus"] as? String != "subscribed" &&
+            (request.operation != .profileRead || fields["intentOnly"] as? Bool == true))
     }
 
     private func authorize(_ work: ConsentWork, reason: HightouchPushJWTRequestReason) {
         guard let user = work.user else { return enqueue(work) }
         work.cache.token(userId: user, sessionId: work.context.sessionId ?? work.context.generation,
                          explicit: work.token, delegate: host.delegate(), reason: reason) { [weak self] token in
-            guard let self else { return }
+            guard let self, self.consentEpoch == work.epoch else { return }
             if case .rejected(let error) = reason, token == nil {
                 self.notifyAuth(user, error, work.request.operation == .profileRead ? .subscriptionRead : .subscriptionUpdate, .rejected)
                 work.complete(.failure(code: error.rawValue, status: 401, retryAfter: nil))
