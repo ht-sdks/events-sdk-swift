@@ -6,6 +6,12 @@ public struct HightouchPushConfig {
     /// Included in every push token event.
     public let appId: String
 
+    /// Selects the acknowledged Mobile API on iOS and Mac Catalyst. Nil retains
+    /// legacy analytics token events, not supported by current push backends.
+    public var mobileRegion: HightouchMobileRegion?
+    public weak var authDelegate: (any HightouchPushAuthDelegate)?
+    var overrideURL: URL?
+
     /// Handles deep link URLs from push notification taps.
     ///
     /// The SDK calls handle(url:inContext:) when the user taps the notification body or an action
@@ -58,5 +64,18 @@ public struct HightouchPushConfig {
 
     public init(appId: String) {
         self.appId = appId
+    }
+
+    public init(appId: String, mobileRegion: HightouchMobileRegion) {
+        self.init(appId: appId)
+        self.mobileRegion = mobileRegion
+    }
+}
+
+@_spi(HightouchInternal) public extension HightouchPushConfig {
+    /// HTTPS gateway for source-built QA apps. Credentials are isolated by URL.
+    var mobileBaseURLOverride: URL? {
+        get { overrideURL }
+        set { overrideURL = newValue }
     }
 }

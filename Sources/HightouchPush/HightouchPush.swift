@@ -33,7 +33,11 @@ public final class HightouchPush {
 
     /// This install's device ID, or `nil` while the stored one cannot be read. Unlike the user and
     /// the token, `identify` and `logout` do not change it.
-    static var deviceId: String? { deviceIdStore.getOrCreate() }
+    static var deviceId: String? {
+        guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
+        let binding = mobile
+        return binding.mobile ? binding.deviceId : deviceIdStore.getOrCreate()
+    }
     static var deviceIdStore: DeviceIdStore = .shared
     static var tokenUploadInterval: TimeInterval {
         _config?.tokenUploadInterval ?? HightouchPushConfig.defaultTokenUploadInterval
@@ -141,15 +145,28 @@ public final class HightouchPush {
     private static func initInternal(analytics: Analytics, config: HightouchPushConfig) {
         _analytics = analytics
         _config = normalizeConfig(config)
-        _currentUserId = analytics.userId
         _apnsToken = UserDefaults.standard.data(forKey: apnsTokenKey)
+        let binding = configureMobile(analytics: analytics, config: normalizeConfig(config))
+        _currentUserId = binding.key == nil ? analytics.userId : nil
         // Arm the device-token plugin from the cache so events fired before the OS
         // re-delivers the token (e.g. a cold-start notification-tap open) still carry it.
         if let token = _apnsToken {
             analytics.setDeviceToken(hexEncode(token))
         }
+        if binding.mobile && analytics.find(pluginType: DeviceToken.self) == nil {
+            analytics.add(plugin: DeviceToken())
+        }
         let plugin = analytics.find(pluginType: DeviceIdPlugin.self) ?? DeviceIdPlugin()
-        plugin.bind { [deviceIdStore] in deviceIdStore.getOrCreate() }
+        let selected = binding.key != nil || binding.reason != nil
+        plugin.bind(redactToken: { [weak engine = binding.engine] in selected || engine?.view.legacy == false }) {
+            [deviceIdStore, weak engine = binding.engine, key = binding.key] in
+            guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
+            if selected || engine?.view.legacy == false {
+                guard let key, let view = engine?.view, view.record?.environment.key == key else { return nil }
+                return view.deviceId
+            }
+            return deviceIdStore.getOrCreate()
+        }
         if plugin.analytics == nil { analytics.add(plugin: plugin) }
         configureBadgeFeatures(config: config)
         configureForegroundHeartbeat()
@@ -194,16 +211,21 @@ extension HightouchPush {
         analytics.setDeviceToken(hexEncode(token))
         #endif
 
-        let forceUpload = _forceUploadNextRegister
+        let forceUpload = !mobile.mobile && _forceUploadNextRegister
         _forceUploadNextRegister = false
-        let uploaded = uploadTokenIfNeeded(token, tokenChanged: previousToken != token, forceUpload: forceUpload)
+        let uploaded = uploadTokenIfNeeded(token, tokenChanged: previousToken != token, forceUpload: forceUpload, fromOS: true)
         if uploaded && forceUpload {
             analytics.flush()
             HightouchMessages.identityDidChange()
         }
     }
 
-    private static func uploadTokenIfNeeded(_ token: Data, tokenChanged: Bool, forceUpload: Bool = false) -> Bool {
+    private static func uploadTokenIfNeeded(_ token: Data, tokenChanged: Bool, forceUpload: Bool = false, fromOS: Bool = false) -> Bool {
+        let binding = mobile
+        if binding.mobile {
+            binding.engine?.observe(hexEncode(token), fromOS: fromOS)
+            return false
+        }
         let permission = cachedNotificationPermission
         let lastReportedPermission = UserDefaults.standard.string(forKey: lastReportedOsNotificationPermissionKey)
         let now = Date().timeIntervalSince1970
@@ -413,7 +435,22 @@ extension HightouchPush {
 
     /// Shared push-specific identify behavior — user-switch logout and APNs token
     /// re-registration — followed by the supplied analytics identify call.
-    private static func performIdentify(userId: String, emit: () -> Void) {
+    static func performIdentify(userId: String, jwt: String? = nil, completion: MobileSyncEngine.Completion? = nil,
+                                emit: () -> Void) {
+        let binding = mobile
+        if binding.mobile || completion != nil {
+            guard let engine = binding.engine, binding.mobile else {
+                completion?(.unavailable(binding.failure))
+                return
+            }
+            guard validMobileUser(userId) else { completion?(.unavailable(.invalidUserId)); return }
+            if let jwt, !JWTCache.valid(jwt) { completion?(.authenticationFailed(.invalid)); return }
+            if binding.record?.desired?.matches(userId) == false { analytics.reset() }
+            emit()
+            engine.identify(userId, jwt: jwt, completion: completion)
+            DispatchQueue.main.async { requestMobileToken() }
+            return
+        }
         if let current = _currentUserId, current != userId {
             logout()
         }
@@ -439,7 +476,8 @@ extension HightouchPush {
 
     /// The userId of the currently identified user. Nil if no user is identified.
     public static var userId: String? {
-        return _currentUserId
+        let binding = mobile
+        return binding.mobile ? binding.record?.desired?.userId : _currentUserId
     }
 
     /// The stable anonymous ID for this device. Generated on first launch, persists across sessions.
@@ -461,6 +499,13 @@ extension HightouchPush {
     ///
     /// Called both explicitly by the developer and internally by identify() on user-switch.
     public static func logout() {
+        let binding = mobile
+        if binding.mobile {
+            let signedIn = binding.record?.desired != nil
+            binding.engine?.logout()
+            if signedIn { resetLocalUser() }
+            return
+        }
         guard _currentUserId != nil else { return }
 
         if let token = _apnsToken {
@@ -501,7 +546,8 @@ extension HightouchPush {
     /// launch. Calling it again with the same value does nothing, so it is safe to call on every
     /// launch with the current consent answer.
     ///
-    /// While off, no event leaves the device and embedded messages are not fetched. Events tracked
+    /// While off, Mobile API logout, cancellation, wipe and unsubscribe remain available.
+    /// Ordinary events are suppressed and embedded messages are not fetched. Events tracked
     /// before the switch still upload. `identify`, `logout` and the APNs token are still recorded
     /// locally, and the user and anonymous id are kept.
     ///
@@ -516,6 +562,11 @@ extension HightouchPush {
         }
         let wasEnabled = analytics.dataCollectionEnabled
         analytics.dataCollectionEnabled = enabled
+        let binding = mobile
+        if binding.mobile {
+            binding.engine?.trigger()
+            return
+        }
         guard enabled, !wasEnabled else { return }
         // Registrations, identifies and logouts made while off were dropped, so send the current
         // state rather than waiting for the heartbeat. The forced register also flushes and syncs
@@ -541,14 +592,16 @@ extension HightouchPush {
     /// To resume, call `setDataCollectionEnabled(true)` and then `identify`.
     ///
     /// It does not delete events already delivered to your warehouse or the messages cached on
-    /// this device, and it does not change the device ID.
+    /// this device. A new Mobile installation gets a new ID; legacy mode keeps its ID.
     public static func wipeData() {
         guard isInitialized else {
             assertionFailure("[HightouchPush] Call initialize() before using the SDK.")
             return
         }
         analytics.dataCollectionEnabled = false
-        sendDeletion()
+        let binding = mobile
+        if binding.mobile { binding.engine?.logout(wipe: true) }
+        else { sendDeletion() }
         resetLocalUser()
         UserDefaults.standard.removeObject(forKey: lastTokenUploadAtKey)
         UserDefaults.standard.removeObject(forKey: lastReportedOsNotificationPermissionKey)
@@ -587,6 +640,11 @@ extension HightouchPush {
     // iOS also posts didBecomeActive when the system permission alert closes.
     static func configureForegroundHeartbeat() {
         guard foregroundHeartbeatObserverToken == nil else { return }
+        _ = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { _ in
+            if mobile.mobile { mobile.engine?.trigger() }
+        }
         foregroundHeartbeatObserverToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
@@ -597,6 +655,7 @@ extension HightouchPush {
     }
 
     static func handleForegroundHeartbeat() {
+        if mobile.mobile { mobile.engine?.trigger() }
         refreshNotificationPermission()
     }
     #else

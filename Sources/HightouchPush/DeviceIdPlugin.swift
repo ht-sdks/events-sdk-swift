@@ -12,10 +12,12 @@ final class DeviceIdPlugin: Plugin {
     weak var analytics: Analytics?
     private let lock = NSLock()
     private var readID: () -> String? = { HightouchPush.deviceId }
+    private var redactToken: () -> Bool = { false }
 
-    func bind(_ readID: @escaping () -> String?) {
+    func bind(redactToken: @escaping () -> Bool, _ readID: @escaping () -> String?) {
         lock.lock()
         self.readID = readID
+        self.redactToken = redactToken
         lock.unlock()
     }
 
@@ -23,9 +25,16 @@ final class DeviceIdPlugin: Plugin {
         guard var workingEvent = event else { return event }
         lock.lock()
         let read = readID
+        let redact = redactToken
         lock.unlock()
-        if var context = workingEvent.context?.dictionaryValue, let deviceId = read() {
-            context[keyPath: "htevents.device_id"] = deviceId
+        if var context = workingEvent.context?.dictionaryValue {
+            if let deviceId = read() { context[keyPath: "htevents.device_id"] = deviceId }
+            // Keep APNs delegation and the device-token plugin armed, but do
+            // not forward a Mobile installation's address into the warehouse.
+            if redact(), var device = context["device"] as? [String: Any] {
+                device.removeValue(forKey: "token")
+                context["device"] = device
+            }
             do {
                 workingEvent.context = try JSON(context)
             } catch {

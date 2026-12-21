@@ -72,6 +72,19 @@ enum CepEventTracking {
         HightouchPush.analytics.trackBypassingDataCollection(name: name, properties: merged)
     }
 
+    /// The only Mobile-mode lifecycle event. Use the retiring environment and
+    /// original legacy ID, even if the facade has since been reconfigured.
+    static func retireLegacy(analytics: Analytics, environment: MobileEnvironment, legacy: MobileRecord.Legacy) {
+        var properties: [String: Any] = [
+            "channel_type": Channel.push.rawValue, "_ht_cep_source": Channel.push.source,
+            "app_id": environment.appId, "device_id": legacy.deviceId, "platform": "ios",
+            "provider_event_type": tokenDeleted
+        ]
+        properties["token"] = legacy.token
+        analytics.trackBypassingDataCollection(name: pushTokenEvents, properties: properties)
+        analytics.flush()
+    }
+
     /// Precedence (highest wins): `baseProperties` > `properties` > `messageContext`.
     /// `messageContext` is the opaque bag delivered inside the push payload; it fills in
     /// keys that neither the system nor the caller set, and can never stomp on them.
