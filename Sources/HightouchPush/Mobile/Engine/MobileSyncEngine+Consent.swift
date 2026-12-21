@@ -19,23 +19,18 @@ extension MobileSyncEngine {
     func submit(_ request: ConsentRequest, completion: @escaping (HightouchPushSubscriptionResult) -> Void) {
         queue.async { [self] in
             if !self.initialized || self.unavailable != nil { self.wake() }
-            if let error = self.unavailable { return completion(.unavailable(error)) }
-            let gate = self.host.gate()
-            guard gate.enabled else { return completion(.unavailable(.sdkDisabled)) }
-            guard gate.collection || (request.status != .subscribed &&
-                (request.operation != .profileRead || request.intentOnly)) else {
-                return completion(.unavailable(.dataCollectionDisabled))
+            if let code = consentRejectionCode(request.operation, gate: host.gate(),
+                                               status: request.status?.rawValue, intentOnly: request.intentOnly) {
+                return completion(ConsentCoordinator.localRejection(code))
             }
             if let jwt = request.jwt, !JWTCache.valid(jwt) { return completion(.authenticationFailed(.invalid)) }
-            guard let r = self.record, r.wipe == nil, r.logout == nil, !r.retired else {
-                return completion(request.pkid == nil ? .notGuest : .unavailable(.deletionPending))
-            }
+            guard let r = self.record else { return completion(.unavailable(.mobileAPINotConfigured)) }
             let context = ConsentContext(environmentKey: r.environment.key, sessionId: r.session?.id,
                                          generation: r.generation, deviceId: r.deviceId,
                                          guestLinkVersion: r.guestVersion, now: self.runtime.now())
             // An unrelated profile's JWT must not be available to a later call.
             let shared = request.pkid.map { r.session?.matches($0) == true } ?? false
-            let tokens = shared ? self.cache : JWTCache(queue: self.queue)
+            let tokens = shared ? self.cache : JWTCache(queue: self.queue, now: self.runtime.now)
             self.consent.submit(request, context: context, send: { [weak self] wire, jwt, finish in
                 guard let self else { return }
                 let work = ConsentWork(epoch: self.consentEpoch, request: wire, context: context, cache: tokens, user: request.pkid,
@@ -45,12 +40,33 @@ extension MobileSyncEngine {
         }
     }
 
-    func consentAllowed(_ request: MobileRequest, gate: MobileGate) -> Bool {
-        guard gate.enabled, record?.logout == nil, record?.wipe == nil else { return false }
+    // Apply the same policy at submission, after authorization and immediately before sending.
+    private func consentRejectionCode(_ operation: MobileOperation, gate: MobileGate, status: String?,
+                                      intentOnly: Bool, expectedLinkVersion: Int? = nil) -> String? {
+        if !gate.enabled { return HightouchPushUnavailableReason.sdkDisabled.rawValue }
+        if let unavailable { return unavailable.rawValue }
+        if !gate.collection && (status == HightouchPushSubscriptionStatus.subscribed.rawValue ||
+                                (operation == .profileRead && !intentOnly)) {
+            return HightouchPushUnavailableReason.dataCollectionDisabled.rawValue
+        }
+        guard let record else { return HightouchPushUnavailableReason.mobileAPINotConfigured.rawValue }
+        if operation == .guestRead || operation == .guestWrite {
+            guard let current = record.guestVersion else { return "not_guest" }
+            if let expectedLinkVersion, current != expectedLinkVersion { return "not_guest" }
+        } else {
+            if record.wipe != nil { return HightouchPushUnavailableReason.deletionPending.rawValue }
+            if record.logout != nil { return "unlinking" }
+            if record.retired { return "registration_required" }
+        }
+        return nil
+    }
+
+    func consentRejection(_ request: MobileRequest, gate: MobileGate) -> MobileResponse? {
         let fields = request.bodyFields
-        if let link = fields["expectedLinkVersion"] as? Int, record?.guestVersion != link { return false }
-        return gate.collection || (fields["consentStatus"] as? String != "subscribed" &&
-            (request.operation != .profileRead || fields["intentOnly"] as? Bool == true))
+        guard let code = consentRejectionCode(request.operation, gate: gate, status: fields["consentStatus"] as? String,
+                                             intentOnly: fields["intentOnly"] as? Bool == true,
+                                             expectedLinkVersion: fields["expectedLinkVersion"] as? Int) else { return nil }
+        return .failure(code: code, status: 0, retryAfter: nil)
     }
 
     private func authorize(_ work: ConsentWork, reason: HightouchPushJWTRequestReason) {
@@ -82,13 +98,13 @@ extension MobileSyncEngine {
 
     func driveConsent() {
         let work = pendingConsent.removeFirst()
-        if let floor = record?.floors[work.pool], floor > runtime.now() {
-            work.complete(.failure(code: "rate_limited", status: 429, retryAfter: nil))
+        if let rejection = consentRejection(work.request, gate: host.gate()) {
+            work.complete(rejection)
             queue.async { self.drive() }
             return
         }
-        guard consentAllowed(work.request, gate: host.gate()) else {
-            work.complete(.failure(code: "stale_link", status: 409, retryAfter: nil))
+        if let floor = record?.floors[work.pool], floor > runtime.now() {
+            work.complete(.failure(code: "rate_limited", status: 429, retryAfter: nil))
             queue.async { self.drive() }
             return
         }

@@ -134,9 +134,21 @@ final class ConsentCoordinator {
         }
     }
 
+    // Status zero is reserved for refusals before transport. Unlike an HTTP
+    // conflict, a local refusal cannot have spent the submitted version.
+    static func localRejection(_ code: String) -> HightouchPushSubscriptionResult {
+        if let reason = HightouchPushUnavailableReason(rawValue: code) { return .unavailable(reason) }
+        switch code {
+        case "not_guest": return .notGuest
+        case "unlinking", "registration_required": return .deferred(code)
+        default: return .rejected(code)
+        }
+    }
+
     private func receive(_ response: MobileResponse, for call: Call) {
         switch response {
         case .failure(let code, let status, _):
+            if status == 0 { return finish(call, Self.localRejection(code)) }
             if code == "superseded" { return finish(call, .superseded) }
             let paused = ["operation_paused", "policy_unavailable", "verification_unavailable"]
             if status == 429 || (status == 503 && paused.contains(code)) {
