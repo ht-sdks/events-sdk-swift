@@ -1,0 +1,151 @@
+import Foundation
+
+struct MobileSession: Codable {
+    enum Origin: String, Codable { case migratedFromLegacy, identify }
+    var id = mobileID()
+    let userId: String
+    var origin: Origin = .identify
+
+    func matches(_ user: String) -> Bool { userId.utf8.elementsEqual(user.utf8) }
+}
+
+struct MobileAttempt: Codable {
+    enum Phase: String, Codable { case uncertain, ready, conflict }
+    let request: MobileRequest
+    let generation: String
+    let sessionId: String?
+    let fingerprint: String
+    let created: Date
+    var lastSent: Date
+    var phase: Phase = .uncertain
+    var replayed = false
+    var rejected: HightouchPushJWTError?
+    var token: String?
+    var metadataHash: String?
+    var expectedVersion: Int?
+    var cancel: String?
+    var conflict: String?
+    var operation: MobileOperation { request.operation }
+    var key: String { request.key! } // Only keyed lifecycle writes are journaled.
+}
+
+/// Single transaction boundary for desired state, evidence, and safety obligations.
+/// A credential or JWT must never become a member of this value.
+struct MobileRecord: Codable {
+    enum State: String, Codable { case unconfirmed, confirmed, revoked, invalidated }
+    struct Legacy: Codable {
+        let deviceId: String
+        var token: String?
+        var sent = false
+    }
+    struct Intent: Codable {
+        let sessionId: String
+        let key: String
+        let version: Int
+    }
+    struct Link: Codable {
+        let sessionId: String
+        let key: String
+        let verified: Bool
+    }
+    struct Token: Codable {
+        let value: String
+        var launch: String?
+        var hash: String { mobileHash(Data(value.utf8)) }
+    }
+    struct Acknowledgement: Codable {
+        let hash: String
+        let suffix: String
+        let metadataHash: String?
+        let version: Int
+        let time: Date
+    }
+    struct Logout: Codable {
+        var cancel = [String: Int]()
+        var probe = false
+    }
+    struct Wipe: Codable {
+        var recheckAfter: Date?
+        var queued: MobileSession?
+        var decommission = false
+    }
+    let environment: MobileEnvironment
+    let deviceId: String
+    let generation: String
+    var state = State.unconfirmed
+    var revision = 0
+    var session: MobileSession?
+    var observed: Token?
+    var acknowledged: Acknowledgement?
+    var snapshot: MobileSnapshot?
+    var link: Link?
+    var intent: Intent?
+    var logout: Logout?
+    var wipe: Wipe?
+    var deletion = HightouchPushDataDeletionStatus.notRequested
+    var legacy: Legacy?
+    var attempts = [MobileOperation: MobileAttempt]()
+    var authBlock: HightouchPushJWTError?
+    var floors = [MobilePool: Date]()
+    var conflicts = [String: Int]()
+    var blocked = [String: String]()
+    var omitMetadata = Set<String>()
+    var collision = false
+    var needsState = false
+    var lastRegistrationSend: Date?
+
+    var retired: Bool { state == .revoked || state == .invalidated }
+    var desired: MobileSession? { wipe?.queued ?? session }
+    var confirmed: Link? { link?.sessionId == session?.id ? link : nil }
+    var guestVersion: Int? {
+        guard state == .confirmed, snapshot?.linkState == "guest", desired == nil,
+              logout == nil, wipe == nil, intent == nil, attempts[.intent] == nil else { return nil }
+        return snapshot?.linkVersion
+    }
+
+    mutating func beginLogout() {
+        revision += 1
+        defer {
+            session = nil
+            wipe?.queued = nil
+            authBlock = nil
+            link = nil
+            intent = nil
+        }
+        guard wipe == nil, !retired else { return }
+        guard session != nil || logout != nil || intent != nil || attempts[.intent] != nil ||
+                (snapshot != nil && snapshot?.linkState != "guest") else { return }
+        var barrier = logout ?? Logout()
+        if let intent { barrier.cancel[intent.key] = intent.version - 1 }
+        if let pending = attempts[.intent] { barrier.cancel[pending.key] = pending.expectedVersion }
+        if attempts.values.contains(where: { $0.phase != .ready }) { barrier.probe = true }
+        attempts[.intent] = nil
+        attempts[.link] = nil
+        logout = barrier
+    }
+
+    mutating func beginWipe(decommission: Bool) {
+        beginLogout()
+        logout = nil
+        if wipe == nil {
+            wipe = Wipe(recheckAfter: state == .unconfirmed ? lastRegistrationSend?.addingTimeInterval(600) : nil)
+            attempts.removeAll()
+        }
+        if decommission { wipe?.decommission = true }
+        observed = nil
+        acknowledged = nil
+        deletion = .pending
+    }
+
+    mutating func applySnapshot(_ next: MobileSnapshot) {
+        guard next.deviceId == deviceId, next.stateSeq > (snapshot?.stateSeq ?? 0) else { return }
+        snapshot = next
+        if next.linkState != "linked" || next.linkRequestId != link?.key { link = nil }
+        if next.linkState != "link_pending" || next.intentRequestId != intent?.key { intent = nil }
+        if next.tokenVersion != acknowledged?.version { acknowledged = nil }
+        if var barrier = logout {
+            barrier.cancel = barrier.cancel.filter { $0.value >= next.linkVersion || $0.key == next.intentRequestId }
+            logout = barrier
+        }
+    }
+}
