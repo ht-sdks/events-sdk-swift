@@ -35,6 +35,12 @@ final class MobileTestServer: MobileSending {
     private var pending = [Call]()
     private(set) var history = [Call]()
 
+    var hasPending: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return !pending.isEmpty
+    }
+
     func send(_ request: MobileRequest, environment: MobileEnvironment, credential: InstallationCredential,
               jwt: String?, completion: @escaping (MobileResponse) -> Void) -> MobileCancellable {
         let call = Call(request: request, environment: environment, credential: credential, jwt: jwt, reply: completion)
@@ -90,6 +96,12 @@ final class MobileTestServer: MobileSending {
     private var claimed = Set<String>()
     var devices = [String: Device]()
     var expiredJWT: String?
+    private struct ProfileTopic: Hashable {
+        let environment: String
+        let profile: Data
+        let topic: String
+    }
+    private var choices = [ProfileTopic: (status: String, version: Int)]()
 
     /// Apply the version checks and mutation independently of the SDK's journal.
     /// Use the real decoder, including the distinct HTTP ID and nested receipt.
@@ -115,6 +127,28 @@ final class MobileTestServer: MobileSending {
                 data["outcome"] = result
             }
             return try success(outcome, data)
+        }
+        // Unlike lifecycle writes, consent has no idempotency receipt. Keep
+        // the committed choice even when the test drops the response.
+        if call.op == .profileRead || call.op == .profileWrite {
+            let topic = try XCTUnwrap(fields["topicId"] as? String)
+            let profile = try XCTUnwrap(fields["profileId"] as? String)
+            let scope = ProfileTopic(environment: call.environment.key, profile: Data(profile.utf8), topic: topic)
+            var choice = choices[scope] ?? (status: "subscribed", version: 1)
+            if call.op == .profileWrite {
+                guard fields["expectedConsentVersion"] as? String == "v\(choice.version)" else {
+                    return .failure(code: "stale_consent", status: 409, retryAfter: nil)
+                }
+                choice.status = try XCTUnwrap(fields["consentStatus"] as? String)
+                choice.version += 1
+                choices[scope] = choice
+            }
+            let version = "v\(choice.version)"
+            if fields["intentOnly"] as? Bool == true { return try success("accepted", ["consentVersion": version]) }
+            return try success(call.op == .profileRead ? "unchanged" : "applied", [
+                "topicId": topic, "consentStatus": choice.status, "consentVersion": version,
+                "source": choice.version == 1 ? "default" : "explicit"
+            ])
         }
         let stale = MobileResponse.failure(code: "stale_link", status: 409, retryAfter: nil)
         if call.op == .link, let jwt = call.jwt, jwt == expiredJWT {

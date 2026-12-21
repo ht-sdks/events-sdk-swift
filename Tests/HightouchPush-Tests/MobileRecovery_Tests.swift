@@ -5,7 +5,7 @@ import FoundationNetworking
 import XCTest
 @testable import HightouchPush
 
-private final class RecoveryFixture {
+final class RecoveryFixture {
     final class Inputs {
         var enabled = true
         var collection = true
@@ -34,6 +34,8 @@ private final class RecoveryFixture {
     let records: MobileRecordStore
     var host: MobileHost
     var engine: MobileSyncEngine!
+    var restartFacade: ((RecoveryFixture) throws -> Void)?
+    var interruptedAt: Int?
 
     init() throws {
         let directory = self.directory, inputs = self.inputs
@@ -50,17 +52,20 @@ private final class RecoveryFixture {
         try? FileManager.default.removeItem(at: directory)
     }
 
-    func launch(legacy: Bool = false, store: InstallationStoring? = nil) {
-        engine?.stop()
+    func makeRuntime(store: InstallationStoring? = nil) -> MobileRuntime {
         inputs.timers.removeAll()
-        let runtime = MobileRuntime(records: records, credentials: store ?? credentials, client: server,
-                                    now: { [inputs] in inputs.now },
-                                    metadata: { DeviceMetadata(fields: ["locale": "en_US"]) },
-                                    jitter: { 1 }, delay: { [inputs] seconds, action in
-                                        inputs.timers.append((inputs.now.addingTimeInterval(seconds), action))
-                                    })
-        engine = MobileSyncEngine(runtime: runtime, host: host)
-        engine.configure(legacy ? nil : environment, host: host)
+        return MobileRuntime(records: records, credentials: store ?? credentials, client: server,
+                             now: { [inputs] in inputs.now },
+                             metadata: { DeviceMetadata(fields: ["locale": "en_US"]) },
+                             jitter: { 1 }, delay: { [inputs] seconds, action in
+                                 inputs.timers.append((inputs.now.addingTimeInterval(seconds), action))
+                             })
+    }
+
+    func launch(legacy: Bool = false, store: InstallationStoring? = nil, destination: MobileEnvironment? = nil) {
+        engine?.stop()
+        engine = MobileSyncEngine(runtime: makeRuntime(store: store), host: host)
+        engine.configure(legacy ? nil : (destination ?? environment), host: host)
     }
 
     // Drain the engine queue after each scripted result, before changing inputs.
@@ -428,7 +433,7 @@ final class MobileRecovery_Tests: XCTestCase {
         XCTAssertFalse(f.inFlight)
     }
 
-    private struct DeniedStore: InstallationStoring {
+    struct DeniedStore: InstallationStoring {
         func read(_ key: String) throws -> InstallationCredential? { nil }
         func add(_ credential: InstallationCredential, for key: String) throws { throw InstallationStoreError.inaccessible }
         func update(_ credential: InstallationCredential, for key: String) throws { XCTFail("Unexpected replacement") }
