@@ -140,7 +140,7 @@ final class ConsentCoordinator {
         if let reason = HightouchPushUnavailableReason(rawValue: code) { return .unavailable(reason) }
         switch code {
         case "not_guest": return .notGuest
-        case "unlinking", "registration_required": return .deferred(code)
+        case "unlinking", "registration_required", "evidence_pending": return .deferred(code)
         default: return .rejected(code)
         }
     }

@@ -48,6 +48,37 @@ final class MobileLifecycleGate_Tests: XCTestCase {
         wait(for: [done], timeout: 2)
     }
 
+    func testGuestWriteCannotBypassEvidenceDuringAStandardPoolFloor() throws {
+        let f = try RecoveryFixture()
+        try f.register()
+        let topic = mobileID()
+        var version: HightouchPushConsentVersion?
+        f.engine.submit(.init(operation: .guestRead, pkid: nil, topicId: topic, status: nil,
+                              version: nil, jwt: nil)) { if case .loaded(let value) = $0 { version = value.version } }
+        try f.answer(.guestRead, with: .success(.init(outcome: "unchanged", warning: nil, snapshot: nil, receipt: nil, data: [
+            "topicId": topic, "consentStatus": "subscribed", "source": "default",
+            "guestPaused": false, "consentVersion": "v1"
+        ])))
+        let choice = ConsentRequest(operation: .guestWrite, pkid: nil, topicId: topic, status: .unsubscribed,
+                                    version: try XCTUnwrap(version), jwt: nil)
+        f.engine.observe("bbbb", fromOS: true)
+        let token = try f.server.take(.token)
+        _ = try f.server.apply(token)
+        token.reply(.ambiguous)
+        let deferred = expectation(description: "wait for proof of rotation")
+        f.engine.submit(choice) {
+            XCTAssertEqual($0, .deferred("evidence_pending"))
+            deferred.fulfill()
+        }
+        wait(for: [deferred], timeout: 2)
+        XCTAssertFalse(f.inFlight)
+        f.advance(2)
+        try f.answer(.state)
+        f.engine.submit(choice) { XCTAssertEqual($0, .rejected("forbidden")) }
+        let write = try f.answer(.guestWrite, with: .failure(code: "forbidden", status: 403, retryAfter: nil))
+        XCTAssertEqual(write.fields["expectedConsentVersion"] as? String, "v1")
+    }
+
     func testSameClockTokenRotationNotifiesButLossOfProofDoesNot() throws {
         let f = try RecoveryFixture()
         let id = try f.register()

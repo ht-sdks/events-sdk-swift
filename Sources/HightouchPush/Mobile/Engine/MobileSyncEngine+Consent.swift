@@ -11,6 +11,11 @@ extension MobileSyncEngine {
         var token: String?
         var refreshed = false
 
+        var authSession: String { context.sessionId ?? context.generation }
+        var authOperation: HightouchPushAuthFailure.Operation {
+            request.operation == .profileRead ? .subscriptionRead : .subscriptionUpdate
+        }
+
         var pool: MobilePool {
             .pool(request.operation, unsubscribe: request.bodyFields["consentStatus"] as? String == "unsubscribed")
         }
@@ -71,11 +76,11 @@ extension MobileSyncEngine {
 
     private func authorize(_ work: ConsentWork, reason: HightouchPushJWTRequestReason) {
         guard let user = work.user else { return enqueue(work) }
-        work.cache.token(userId: user, sessionId: work.context.sessionId ?? work.context.generation,
+        work.cache.token(userId: user, sessionId: work.authSession,
                          explicit: work.token, delegate: host.delegate(), reason: reason) { [weak self] token in
             guard let self, self.consentEpoch == work.epoch else { return }
             if case .rejected(let error) = reason, token == nil {
-                self.notifyAuth(user, error, work.request.operation == .profileRead ? .subscriptionRead : .subscriptionUpdate, .rejected)
+                self.notifyAuth(user, error, work.authOperation, .rejected)
                 work.complete(.failure(code: error.rawValue, status: 401, retryAfter: nil))
                 return
             }
@@ -103,6 +108,15 @@ extension MobileSyncEngine {
             queue.async { self.drive() }
             return
         }
+        // A standard-pool floor can make the scheduler idle while an
+        // installation probe is still owed. Do not let a guest PUT use
+        // its separate safety pool to jump that probe on the same device.
+        if work.request.operation == .guestWrite, let record, host.gate().collection || record.stateProbe == .unsubscribe,
+           record.stateProbe != nil || record.attempts.values.contains(where: { $0.phase != .ready }) {
+            work.complete(.failure(code: "evidence_pending", status: 0, retryAfter: nil))
+            queue.async { self.drive() }
+            return
+        }
         if let floor = record?.floors[work.pool], floor > runtime.now() {
             work.complete(.failure(code: "rate_limited", status: 429, retryAfter: nil))
             queue.async { self.drive() }
@@ -117,8 +131,6 @@ extension MobileSyncEngine {
     }
 
     private func receiveConsent(_ response: MobileResponse, work: ConsentWork) {
-        let operation: HightouchPushAuthFailure.Operation = work.request.operation == .profileRead
-            ? .subscriptionRead : .subscriptionUpdate
         switch response {
         case .failure(let code, let status, let after):
             if code == "installation_invalid" {
@@ -137,21 +149,21 @@ extension MobileSyncEngine {
                 backoff(work.request.operation, after: after, pool: work.pool)
                 persist()
             } else if let user = work.user, let error = HightouchPushJWTError(rawValue: code) {
-                work.cache.reject(work.token, userId: user, sessionId: work.context.sessionId ?? work.context.generation, error: error)
+                work.cache.reject(work.token, userId: user, sessionId: work.authSession, error: error)
                 if !work.refreshed {
                     var retry = work
                     retry.refreshed = true
                     retry.token = nil
                     return authorize(retry, reason: .rejected(error))
                 }
-                notifyAuth(user, error, operation, .rejected)
+                notifyAuth(user, error, work.authOperation, .rejected)
             } else if ["workspace_misconfigured", "parent_model_unmapped", "guest_unavailable", "forbidden",
                        "mobile_not_enabled", "unsupported_region"].contains(code) {
                 report(code)
             }
         case .success(let envelope):
             if let user = work.user, let warning = envelope.warning.flatMap(HightouchPushJWTError.init(rawValue:)) {
-                notifyAuth(user, warning, operation, .acceptedWithWarning)
+                notifyAuth(user, warning, work.authOperation, .acceptedWithWarning)
             }
         case .ambiguous: break
         }
