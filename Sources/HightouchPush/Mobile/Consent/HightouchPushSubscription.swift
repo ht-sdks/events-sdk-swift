@@ -12,7 +12,7 @@ public struct HightouchPushSubscription: Sendable, Equatable {
     public let topicId: String
     public let status: HightouchPushSubscriptionStatus
     public let source: Source
-    /// Whether guest delivery is paused for this topic. Always nil for a profile.
+    /// Present only for older guest responses that include the delivery pause flag.
     public let guestPaused: Bool?
     /// Pass this exact version back when saving the choice displayed to the user.
     public let version: HightouchPushConsentVersion

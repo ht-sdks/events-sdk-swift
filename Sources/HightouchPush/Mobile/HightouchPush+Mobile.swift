@@ -159,7 +159,7 @@ extension HightouchPush {
             result["tokenVersion"] = String(s.tokenVersion)
             result["stateSeq"] = String(s.stateSeq)
             result["providerStatus"] = s.providerStatus
-            result["guestPaused"] = String(s.guestPaused)
+            if let paused = s.guestPaused { result["guestPaused"] = String(paused) }
             result["linkVerified"] = String(s.linkVerified)
         }
         return result

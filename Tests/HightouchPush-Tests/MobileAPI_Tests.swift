@@ -206,6 +206,10 @@ final class MobileAPI_Tests: XCTestCase {
         let bare = #"{"requestId":"\#(key)","outcome":"unchanged","data":{\#(snapshot)}}"#
         guard case .success(let read) = decode(200, bare, for: state) else { return XCTFail() }
         XCTAssertNil(read.receipt)
+        let current = bare.replacingOccurrences(of: #","guestPaused":true"#, with: "")
+        guard case .success(let deviceState) = decode(200, current, for: state) else { return XCTFail() }
+        XCTAssertNil(deviceState.snapshot?.guestPaused)
+        XCTAssertEqual(deviceState.snapshot?.providerStatus, "invalid")
         XCTAssertEqual(read.snapshot?.providerStatus, "invalid")
         let noop = #"{"requestId":"\#(app)","outcome":"unchanged","data":{\#(snapshot),"requestId":"\#(key)","outcome":"noop"}}"#
         guard case .success(let cancelled) = decode(200, noop, for: state) else { return XCTFail() }
@@ -245,6 +249,11 @@ final class MobileAPI_Tests: XCTestCase {
         let guest = #"{"requestId":"\#(key)","outcome":"unchanged","data":{"topicId":"\#(topic)","consentVersion":"v2","consentStatus":"subscribed","guestPaused":true,"source":"default"}}"#
         guard case .success(let value) = decode(200, guest, for: read) else { return XCTFail() }
         XCTAssertEqual(value.data["guestPaused"] as? Bool, true)
+        let current = guest.replacingOccurrences(of: #","guestPaused":true"#, with: "")
+        guard case .success(let preference) = decode(200, current, for: read) else { return XCTFail() }
+        XCTAssertNil(preference.data["guestPaused"])
+        let invalid = guest.replacingOccurrences(of: #""guestPaused":true"#, with: #""guestPaused":"yes""#)
+        guard case .ambiguous = decode(200, invalid, for: read) else { return XCTFail() }
         guard case .ambiguous = decode(200, accepted, for: read) else { return XCTFail() }
     }
 

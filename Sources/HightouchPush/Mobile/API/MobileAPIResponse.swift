@@ -10,7 +10,7 @@ struct MobileSnapshot: Codable, Equatable {
     let tokenVersion: Int
     let stateSeq: Int
     let providerStatus: String
-    let guestPaused: Bool
+    let guestPaused: Bool?
     let linkVerified: Bool
     var intentRequestId: String?
     var linkRequestId: String?
@@ -143,9 +143,8 @@ private extension MobileEnvelope {
               let topic = data["topicId"] as? String, topic == fields["topicId"] as? String,
               let status = data["consentStatus"] as? String, ["subscribed", "unsubscribed"].contains(status),
               let source = data["source"] as? String, ["default", "explicit"].contains(source) else { return false }
-        if request.operation == .guestRead || request.operation == .guestWrite {
-            guard let paused = data["guestPaused"], MobileRequest.isBoolean(paused) else { return false }
-        }
+        if request.operation == .guestRead || request.operation == .guestWrite,
+           let paused = data["guestPaused"], !MobileRequest.isBoolean(paused) { return false }
         return true
     }
 }
