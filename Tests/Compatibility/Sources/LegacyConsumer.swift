@@ -1,0 +1,48 @@
+import Foundation
+import Hightouch
+import HightouchPush
+
+// Compile only: a host application sees neither SPI nor @testable declarations.
+private struct Traits: Codable {
+    let name: String
+}
+
+private func configure(appId: String, configuration: Configuration, analytics: Analytics) {
+    let _: (String) -> HightouchPushConfig = HightouchPushConfig.init
+    let _: (String) -> HightouchPushConfig = HightouchPushConfig.init(appId:)
+    let _: [HightouchPushConfig] = [appId].map(HightouchPushConfig.init(appId:))
+    let _: [HightouchPushConfig] = [appId].map(HightouchPushConfig.init)
+
+    var config = HightouchPushConfig(appId: appId)
+    config.urlDelegate = nil
+    config.customActionDelegate = nil
+    config.silentPushDelegate = nil
+    config.autoClearBadgeOnForeground = true
+    config.allowedProtocols = ["example"]
+    config.tokenUploadInterval = HightouchPushConfig.defaultTokenUploadInterval
+    config.messages = HightouchMessagesConfig()
+    HightouchPush.initialize(configuration: configuration, config: config)
+    HightouchPush.initialize(analytics: analytics, config: config)
+}
+
+private func lifecycle(userId: String, token: Data, traits: [String: Any]?) {
+    HightouchPush.register(token: token)
+    HightouchPush.refreshNotificationPermission()
+    HightouchPush.refreshNotificationPermission(completion: {})
+    HightouchPush.identify(userId: userId)
+    HightouchPush.identify(userId: userId, traits: traits)
+    HightouchPush.identify(userId: userId, traits: ["name": "Alice", "age": 42])
+    HightouchPush.identify(userId: userId, traits: nil)
+    HightouchPush.identify(userId: userId, traits: Traits(name: "Alice"))
+    HightouchPush.identify(userId: userId, traits: nil as Traits?)
+    let _: String? = HightouchPush.userId
+    let _: String = HightouchPush.anonymousId
+    HightouchPush.setDataCollectionEnabled(HightouchPush.isDataCollectionEnabled)
+    HightouchPush.logout()
+    HightouchPush.wipeData()
+}
+
+@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
+private func identifyFromAsyncCode(userId: String) async {
+    HightouchPush.identify(userId: userId)
+}
