@@ -49,13 +49,15 @@ final class JWTCache {
 
     private let queue: DispatchQueue
     private let timeout: TimeInterval
+    private let now: () -> Date
     private var tokens: [Key: Token] = [:]
     private var pending: [Key: Request] = [:]
     private var mismatches: [Key: Set<String>] = [:]
 
-    init(queue: DispatchQueue, timeout: TimeInterval = 10) {
+    init(queue: DispatchQueue, timeout: TimeInterval = 10, now: @escaping () -> Date = Date.init) {
         self.queue = queue
         self.timeout = timeout
+        self.now = now
     }
 
     /// Header safety and compact shape only. Don't require readable claims or a particular algorithm.
@@ -120,7 +122,7 @@ final class JWTCache {
         }
         var requestReason = reason
         if let cached {
-            guard let expiry = cached.expiry, expiry <= Date().timeIntervalSince1970 + 60 else {
+            guard let expiry = cached.expiry, expiry <= now().timeIntervalSince1970 + 60 else {
                 return completion(cached.jwt)
             }
             requestReason = .expiring

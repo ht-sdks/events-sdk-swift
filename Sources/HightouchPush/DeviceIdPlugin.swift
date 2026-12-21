@@ -5,33 +5,45 @@ import Hightouch
 /// (flattened to `context_htevents_device_id` in warehouse tables), preserving `context.device.id`.
 ///
 /// Registered on the underlying `Analytics` instance by `HightouchPush.initialize(...)`.
-/// When `DeviceIdStore` returns `nil` (for example, before first unlock), the event is returned
-/// unchanged so no empty `htevents` object is emitted.
+/// An unavailable ID (for example, before first unlock) is omitted. Mobile token
+/// redaction still applies even when there's no ID.
 final class DeviceIdPlugin: Plugin {
-    let type = PluginType.before
+    // DeviceToken is a `.before` plugin and may be installed *after* this plugin
+    // on a legacy-to-Mobile upgrade. Run after every `.before`, before destinations.
+    let type = PluginType.enrichment
     weak var analytics: Analytics?
     private let lock = NSLock()
-    private var readID: () -> String? = { HightouchPush.deviceId }
-    private var redactToken: () -> Bool = { false }
+    private var context: () -> (deviceId: String?, redactToken: Bool) = { (HightouchPush.deviceId, false) }
 
-    func bind(redactToken: @escaping () -> Bool, _ readID: @escaping () -> String?) {
+    func bind(_ binding: MobileBinding, legacyStore: DeviceIdStore) {
+        let selected = binding.key != nil || binding.reason != nil
+        // A legacy configuration can still be waiting for decommission. Only
+        // that configuration's epoch may delay its switch to the legacy store.
+        let pending = !selected && binding.mobile ? binding.engine?.view.epoch : nil
         lock.lock()
-        self.readID = readID
-        self.redactToken = redactToken
+        context = { [weak engine = binding.engine, key = binding.key] in
+            if Bundle.main.bundlePath.hasSuffix(".appex") { return (nil, selected) }
+            if selected {
+                guard let key, let view = engine?.view, view.record?.environment.key == key else { return (nil, true) }
+                return (view.deviceId, true)
+            }
+            if let pending, let view = engine?.view, view.epoch == pending, !view.legacy { return (nil, true) }
+            return (legacyStore.getOrCreate(), false)
+        }
         lock.unlock()
     }
 
     func execute<T: RawEvent>(event: T?) -> T? {
         guard var workingEvent = event else { return event }
         lock.lock()
-        let read = readID
-        let redact = redactToken
+        let read = context
         lock.unlock()
         if var context = workingEvent.context?.dictionaryValue {
-            if let deviceId = read() { context[keyPath: "htevents.device_id"] = deviceId }
+            let binding = read()
+            if let deviceId = binding.deviceId { context[keyPath: "htevents.device_id"] = deviceId }
             // Keep APNs delegation and the device-token plugin armed, but do
             // not forward a Mobile installation's address into the warehouse.
-            if redact(), var device = context["device"] as? [String: Any] {
+            if binding.redactToken, var device = context["device"] as? [String: Any] {
                 device.removeValue(forKey: "token")
                 context["device"] = device
             }
@@ -39,6 +51,7 @@ final class DeviceIdPlugin: Plugin {
                 workingEvent.context = try JSON(context)
             } catch {
                 analytics?.reportInternalError(error)
+                if binding.redactToken { return nil }
             }
         }
         return workingEvent

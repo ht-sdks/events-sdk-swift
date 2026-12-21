@@ -6,39 +6,49 @@ extension MobileSyncEngine {
         guard let r = record else { return }
         if status == 429 || status == 503 {
             if op != .state { record?.attempts[op]?.phase = .ready }
-            if op == .state, let attempt, attempt.phase == .conflict { countConflict(attempt, code: code) }
+            if op == .state { countFailedProbe(attempt, code: code) }
             return backoff(op, after: after)
         }
         if code == "unsupported_region" || code == "mobile_not_enabled" {
             report(code)
             if op != .state { record?.attempts[op]?.phase = .ready }
             configurationBlock = code == "unsupported_region" ? .distantFuture : runtime.now().addingTimeInterval(60)
-            if r.wipe != nil || r.logout != nil { backoff(op, after: 60) }
+            if r.wipe != nil || r.logout != nil || (op == .state && r.stateProbe == .unsubscribe) {
+                backoff(op, after: 60)
+            }
             settle(.deferred(code))
             return
+        }
+        if let wipe = r.wipe, code == "installation_invalid" || code == "device_occupied" {
+            // A state probe cannot prove a wipe or prevent a late registration.
+            // Leave the conflict phase and recheck with DELETE, never register.
+            if op == .state || code == "device_occupied" {
+                record?.attempts[.wipe] = nil
+            }
+            if let deadline = wipe.recheckAfter, deadline > runtime.now() {
+                return backoff(.wipe, after: deadline.timeIntervalSince(runtime.now()))
+            }
+            if code == "device_occupied" { return backoff(.wipe) }
+            return finishWipe(.noServerRecord)
         }
         if op == .state && r.state == .unconfirmed && (code == "installation_invalid" || code == "device_occupied") {
             record?.logout?.probe = false
             record?.stateProbe = nil
             if attempt?.conflict == "device_occupied" || code == "device_occupied" {
                 replaceCollision()
+            } else if attempt?.phase == .conflict {
+                record?.attempts[.register] = nil
             } else {
                 record?.attempts[.register]?.phase = .ready
             }
             return
         }
         if code == "installation_invalid" {
-            if r.wipe != nil {
-                if let deadline = r.wipe?.recheckAfter, deadline > runtime.now() {
-                    return backoff(.wipe, after: deadline.timeIntervalSince(runtime.now()))
-                }
-                return finishWipe(.noServerRecord)
-            }
             if r.state == .unconfirmed && op == .register { return replaceCollision() }
             return invalidate(.invalidCredential)
         }
         if op == .state {
-            if let attempt, attempt.phase == .conflict { countConflict(attempt, code: code) }
+            countFailedProbe(attempt, code: code)
             report(code)
             return backoff(.state)
         }
@@ -76,9 +86,21 @@ extension MobileSyncEngine {
         }
     }
 
+    func countFailedProbe(_ attempt: MobileAttempt?, code: String) {
+        guard let attempt, attempt.phase == .conflict,
+              attempt.operation != .wipe, attempt.operation != .logout else { return }
+        countConflict(attempt, code: code)
+    }
+
     func countConflict(_ attempt: MobileAttempt, code: String, limit: Int = 3) {
         record?.conflicts[attempt.fingerprint, default: 0] += 1
         if (record?.conflicts[attempt.fingerprint] ?? 0) >= limit {
+            if attempt.operation == .wipe && record?.wipe?.decommission == true && code == "stale_link" {
+                // A region switch has no host-side retry button. Throttle
+                // repeated races, but keep probing until the DELETE succeeds.
+                report(code)
+                return backoff(.wipe)
+            }
             block(attempt.operation, code: code, key: attempt.fingerprint)
         }
     }
@@ -96,7 +118,7 @@ extension MobileSyncEngine {
     }
 
     private func replaceCollision() {
-        guard let old = record else { return }
+        guard let old = record, old.wipe == nil, old.state == .unconfirmed else { return }
         guard !old.collision else { return block(.register, code: "device_occupied") }
         do {
             let fresh = try InstallationCredential.mint()
@@ -112,7 +134,7 @@ extension MobileSyncEngine {
             next.collision = true
             credential = fresh
             record = next
-            resetAuth()
+            resetAuth(clearCache: false)
         } catch { storageUnavailable() }
     }
 
@@ -139,11 +161,7 @@ extension MobileSyncEngine {
 
     func finishWipe(_ status: HightouchPushDataDeletionStatus) {
         guard let old = record, let wipe = old.wipe else { return }
-        var dead = MobileRecord(environment: old.environment, deviceId: old.deviceId, generation: old.generation)
-        dead.state = .revoked
-        dead.session = wipe.queued
-        dead.deletion = status
-        dead.floors = old.floors
+        let dead = old.tombstone(status)
         record = dead
         // Commit the tombstone before deleting the credential. The resolver
         // finishes deletion on the next launch if interrupted between them.
@@ -153,6 +171,7 @@ extension MobileSyncEngine {
             credential = nil
             requestedToken = false
             if wipe.decommission {
+                if case .failed = status { notifyDeletion(status) }
                 try finishDecommission(dead)
                 wake()
             } else {

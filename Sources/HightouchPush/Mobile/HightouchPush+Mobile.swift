@@ -45,7 +45,8 @@ extension HightouchPush {
         print("[HightouchPush] Push delivery on current backends requires mobileRegion.")
     }()
 
-    static func configureMobile(analytics: Analytics, config: HightouchPushConfig) -> MobileBinding {
+    static func configureMobile(analytics: Analytics, config: HightouchPushConfig,
+                                bundlePath: String = Bundle.main.bundlePath) -> MobileBinding {
         let old = mobile.engine
         let next: MobileBinding
         #if os(iOS) || targetEnvironment(macCatalyst)
@@ -53,7 +54,7 @@ extension HightouchPush {
         #else
         let supported = testingRuntime != nil
         #endif
-        if Bundle.main.bundlePath.hasSuffix(".appex") || !supported {
+        if bundlePath.hasSuffix(".appex") || !supported {
             old?.stop()
             next = MobileBinding(engine: nil, reason: config.mobileRegion == nil && config.overrideURL == nil
                                  ? nil : .unsupportedPlatform, key: nil)
@@ -65,6 +66,7 @@ extension HightouchPush {
                 }
                 let host = MobileHost(
                     gate: { MobileGate(enabled: analytics.enabled, collection: analytics.dataCollectionEnabled) },
+                    appId: config.appId,
                     delegate: { config.authDelegate }, analyticsUser: { analytics.userId },
                     cachedToken: { HightouchPush.deviceTokenHex },
                     requestToken: { requestMobileToken() },
@@ -107,11 +109,10 @@ extension HightouchPush {
 
     static func inboxFence(userId: String, token: String) -> String? {
         let binding = mobile
-        guard binding.mobile else { return "legacy" }
-        guard let r = binding.record, binding.deviceId != nil, let session = r.session, session.matches(userId),
-              let link = r.confirmed, r.logout == nil, r.wipe == nil, let ack = r.acknowledged,
-              ack.hash == mobileHash(Data(token.utf8)), r.observed?.hash == ack.hash else { return nil }
-        return [r.generation, session.id, link.key, ack.hash].joined(separator: ":")
+        guard binding.reason == nil else { return nil }
+        guard let view = binding.engine?.view, !view.legacy else { return "legacy" }
+        guard view.unavailable == nil, let record = view.record, record.environment.key == binding.key else { return nil }
+        return record.inboxFence(userId: userId, token: token)
     }
 
     static func submitConsent(_ request: ConsentRequest, completion: @escaping (HightouchPushSubscriptionResult) -> Void) {
@@ -127,19 +128,22 @@ extension HightouchPush {
 
     public static var linkState: HightouchPushLinkState {
         let binding = mobile
-        guard let r = binding.record, binding.engine?.view.unavailable == nil else { return .unavailable(binding.failure) }
-        if r.wipe != nil { return .unavailable(.deletionPending) }
-        if r.logout != nil { return .unlinking }
-        guard r.state == .confirmed else { return .registrationRequired }
-        if let session = r.session {
-            if let link = r.confirmed { return .linked(userId: session.userId, verified: link.verified) }
-            return .pending(userId: session.userId, error: r.authBlock)
+        let view = binding.engine?.view
+        guard view?.unavailable == nil, let record = view?.record, record.environment.key == binding.key else {
+            return .unavailable(binding.reason ?? view?.unavailable ?? .mobileAPINotConfigured)
         }
-        return r.guestVersion == nil ? .unlinking : .guest
+        return record.linkState
     }
 
     public static var dataDeletionStatus: HightouchPushDataDeletionStatus {
-        mobile.record?.deletion ?? .unavailable(mobile.failure)
+        let binding = mobile
+        let view = binding.engine?.view
+        if let record = view?.record, record.environment.key == binding.key, record.deletion != .notRequested {
+            return record.deletion
+        }
+        if let failure = view?.deletionFailure { return failure }
+        if let record = view?.record, record.environment.key == binding.key { return record.deletion }
+        return .unavailable(binding.reason ?? view?.unavailable ?? .mobileAPINotConfigured)
     }
 
     @_spi(HightouchInternal) public static var mobileDiagnostics: [String: String] {

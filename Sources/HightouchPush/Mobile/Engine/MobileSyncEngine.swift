@@ -2,6 +2,7 @@ import Foundation
 
 struct MobileHost {
     var gate: () -> MobileGate
+    var appId: String?
     var delegate: () -> HightouchPushAuthDelegate? = { nil }
     var analyticsUser: () -> String? = { nil }
     var cachedToken: () -> String? = { nil }
@@ -33,6 +34,7 @@ final class MobileSyncEngine: @unchecked Sendable {
         var unavailable: HightouchPushUnavailableReason?
         var legacy = false
         var epoch = 0
+        var deletionFailure: HightouchPushDataDeletionStatus?
 
         var deviceId: String? {
             guard unavailable == nil, let record, !record.retired else { return nil }
@@ -48,6 +50,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var record: MobileRecord?
     var credential: InstallationCredential?
     var unavailable: HightouchPushUnavailableReason?
+    private var decommissionFailure: HightouchPushDataDeletionStatus?
     var legacy = false
     var dirty = false
     var initialized = false
@@ -59,9 +62,11 @@ final class MobileSyncEngine: @unchecked Sendable {
     var flightConsent: ((MobileResponse) -> Void)?
     var timer: String?
     var authRequest: String?
-    var authRequests = Set<String>()
+    var refreshedAttempts = Set<String>()
+    var recoveredSession: String?
     var tried = Set<String>()
-    var notified = Set<String>()
+    // Reserve a notification only when the main-queue delivery passes its fence.
+    @MainActor var notified = Set<AuthNotice>()
     var reported = Set<String>()
     var retries = [MobileOperation: Int]()
     var parked = Set<MobileOperation>()
@@ -71,7 +76,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var pendingConsent = [ConsentWork]()
     var consentEpoch = 0
     let consent = ConsentCoordinator()
-    lazy var cache = JWTCache(queue: queue)
+    lazy var cache = JWTCache(queue: queue, now: runtime.now)
     private let lock = NSLock()
     private var published = View()
 
@@ -89,7 +94,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     func publish() {
         let changing = record?.environment.key != target?.key
         let copy = View(record: changing ? nil : record, unavailable: unavailable ?? (changing ? .deletionPending : nil),
-                        legacy: legacy, epoch: epoch)
+                        legacy: legacy, epoch: epoch, deletionFailure: decommissionFailure)
         lock.lock()
         published = copy
         lock.unlock()
@@ -104,12 +109,13 @@ final class MobileSyncEngine: @unchecked Sendable {
         queue.sync {
             epoch += 1
             let changed = target?.key != environment?.key
-            cancelFlight()
             resetAuth(clearCache: changed)
+            cancelFlight()
             if changed {
                 deferredInputs.removeAll()
                 pendingSafety = nil // decommission supersedes either safety intent
                 configurationBlock = nil
+                blockedProbe = false
             }
             self.host = host
             target = environment
@@ -122,8 +128,8 @@ final class MobileSyncEngine: @unchecked Sendable {
     func stop() {
         queue.sync {
             epoch += 1
-            cancelFlight()
             resetAuth()
+            cancelFlight()
             initialized = false
             unavailable = .invalidConfiguration
             timer = nil
@@ -134,7 +140,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     func trigger() {
         queue.sync {
             requestedToken = false
-            wake()
+            wake(refreshAuth: true)
         }
     }
 
@@ -145,16 +151,16 @@ final class MobileSyncEngine: @unchecked Sendable {
         do {
             let stored = try runtime.credentials.read(r.environment.key)
             if stored == credential { return true }
-            if stored == nil && r.wipe == nil {
+            if stored == nil {
                 self.credential = nil
                 cancelFlight()
-                invalidate(.credentialLost)
-                drive()
+                if r.wipe != nil {
+                    finishWipe(.failed("credential_lost"))
+                } else {
+                    invalidate(.credentialLost)
+                    drive()
+                }
                 return false
-            }
-            if r.wipe != nil {
-                record?.deletion = .failed("credential_lost")
-                if persist() { notifyDeletion(.failed("credential_lost")) }
             }
         } catch {
             // Not readable is different from missing; retain the obligation.
@@ -163,9 +169,11 @@ final class MobileSyncEngine: @unchecked Sendable {
         return false
     }
 
-    func wake() {
-        parked.removeAll()
-        retries.removeAll()
+    func wake(refreshAuth: Bool = false, resetRetries: Bool = true, driveAfter: Bool = true) {
+        if resetRetries {
+            parked.removeAll()
+            retries.removeAll()
+        }
         if let date = configurationBlock, date <= runtime.now() { configurationBlock = nil }
         if !initialized || unavailable == .credentialStorage {
             do {
@@ -192,8 +200,8 @@ final class MobileSyncEngine: @unchecked Sendable {
             deferredInputs.removeAll()
             for input in pending { input(self) }
         }
-        guard persist() else { return }
-        if record?.authBlock != nil { recoverAuthBlock() }
+        guard persist(), driveAfter else { return }
+        if record?.authBlock != nil { recoverAuthBlock(explicit: refreshAuth) }
         drive()
     }
 
@@ -230,7 +238,7 @@ final class MobileSyncEngine: @unchecked Sendable {
         case .created(let new, let reinstalled):
             var fresh = MobileRecord(environment: environment, deviceId: new.deviceId, generation: new.generation)
             if !reinstalled, let migration {
-                fresh.legacy = .init(deviceId: migration, token: host.cachedToken())
+                fresh.legacy = .init(deviceId: migration, token: host.cachedToken(), appId: host.appId)
                 if let user = host.analyticsUser(), validMobileUser(user) {
                     fresh.session = MobileSession(userId: user, origin: .migratedFromLegacy)
                 }
@@ -238,12 +246,18 @@ final class MobileSyncEngine: @unchecked Sendable {
             record = fresh
             credential = new
         case .missing:
-            if old?.wipe != nil || leaving {
-                record?.deletion = .failed("credential_lost")
-                if let record { try store.save(record) }
-                throw CocoaError(.fileReadNoPermission)
+            if let old, old.wipe != nil || leaving || pendingSafety == .wipe {
+                // A definite item-not-found cannot be repaired by waiting for
+                // unlock. Durably record the failure without claiming erasure.
+                let status = HightouchPushDataDeletionStatus.failed("credential_lost")
+                let dead = old.tombstone(status)
+                try store.save(dead)
+                record = dead
+                pendingSafety = nil
+                notifyDeletion(status)
+            } else {
+                invalidate(.credentialLost)
             }
-            invalidate(.credentialLost)
         case .retired: break
         }
         guard var current = record else { throw CocoaError(.fileReadCorruptFile) }
@@ -272,11 +286,13 @@ final class MobileSyncEngine: @unchecked Sendable {
     }
 
     func finishDecommission(_ previous: MobileRecord) throws {
+        if case .failed = previous.deletion { decommissionFailure = previous.deletion }
         try runtime.records.remove(previous.environment)
         try runtime.records.save(MobileIndex(active: nil, migrated: true))
         record = nil
         credential = nil
         requestedToken = false
+        configurationBlock = nil
         initialized = false
         try bootstrap()
         initialized = true
@@ -306,16 +322,16 @@ final class MobileSyncEngine: @unchecked Sendable {
     }
 
     /// Locked-device inputs are held in order until both stores can be read.
-    func input(_ work: @escaping (MobileSyncEngine) -> Void) {
+    func input(resetRetries: Bool = true, _ work: @escaping (MobileSyncEngine) -> Void) {
         queue.sync {
             deferredInputs.append(work)
-            wake()
+            wake(resetRetries: resetRetries)
         }
     }
 
     func observe(_ value: String, fromOS: Bool) {
         guard !value.isEmpty else { return }
-        input { engine in
+        input(resetRetries: fromOS) { engine in
             guard var r = engine.record, r.wipe == nil else { return }
             if r.retired {
                 guard fromOS && engine.host.gate().open else { return }
@@ -329,6 +345,7 @@ final class MobileSyncEngine: @unchecked Sendable {
                     fresh.session = r.session
                     fresh.deletion = r.deletion
                     fresh.floors = r.floors
+                    fresh.legacy = r.legacy
                     r = fresh
                 } catch { engine.storageUnavailable(); return }
             }
@@ -370,7 +387,10 @@ final class MobileSyncEngine: @unchecked Sendable {
 
     func resetAuth(clearCache: Bool = true) {
         authRequest = nil
-        if clearCache { authRequests.removeAll() }
+        if clearCache {
+            refreshedAttempts.removeAll()
+            recoveredSession = nil
+        }
         consentEpoch += 1
         consent.invalidate()
         pendingConsent.removeAll()

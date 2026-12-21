@@ -50,6 +50,14 @@ struct MobileRecordStore {
         try data.write(to: stage)
         #endif
         try protect(stage)
+        let handle = try FileHandle(forWritingTo: stage)
+        if #available(iOS 13.4, macOS 10.15.4, macCatalyst 13.4, tvOS 13.4, watchOS 6.2, *) {
+            try handle.synchronize()
+            try handle.close()
+        } else {
+            defer { handle.closeFile() }
+            guard fsync(handle.fileDescriptor) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        }
         try boundary(false)
         guard rename(stage.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         try boundary(true)

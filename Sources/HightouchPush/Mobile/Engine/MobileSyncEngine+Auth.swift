@@ -1,30 +1,33 @@
 import Foundation
 
 extension MobileSyncEngine {
-    func identify(_ userId: String, jwt: String? = nil, completion: Completion? = nil) {
-        guard validMobileUser(userId) else { completion?(.unavailable(.invalidUserId)); return }
-        if let jwt, !JWTCache.valid(jwt) { completion?(.authenticationFailed(.invalid)); return }
-        queue.sync {
-            guard initialized, unavailable == nil, record?.wipe?.decommission != true else {
-                if target != nil {
-                    deferredInputs.append { _ = $0.applyIdentity(userId, jwt: jwt) }
-                }
-                let reason = unavailable ?? .deletionPending
-                wake()
-                completion?(.unavailable(reason))
-                return
+    enum IdentityChange { case accepted, switched, rejected }
+
+    /// Decide on the writer, then let the facade emit analytics outside the queue.
+    @discardableResult
+    func identify(_ userId: String, jwt: String? = nil, completion: Completion? = nil) -> IdentityChange {
+        guard validMobileUser(userId) else { completion?(.unavailable(.invalidUserId)); return .rejected }
+        if let jwt, !JWTCache.valid(jwt) { completion?(.authenticationFailed(.invalid)); return .rejected }
+        return queue.sync {
+            if !initialized || unavailable == .credentialStorage { wake(driveAfter: false) }
+            guard initialized, unavailable == nil, let previous = record, previous.wipe?.decommission != true else {
+                completion?(.unavailable(unavailable ?? (legacy ? .mobileAPINotConfigured : .deletionPending)))
+                drive()
+                return .rejected
             }
+            let switched = previous.desired?.matches(userId) == false
             guard let r = applyIdentity(userId, jwt: jwt) else {
                 completion?(.authenticationFailed(.subjectMismatch))
-                return
+                return .rejected
             }
             if let completion { waiters.append(completion) }
-            guard persist() else { return }
+            guard persist() else { return .rejected }
             if let link = r.confirmed { settle(.linked(verified: link.verified)) }
             else if r.wipe != nil { settle(.deferred("wipe_pending")) }
             else if r.state != .confirmed { settle(.registrationRequired) }
             else if !host.gate().open { settle(.deferred("collection_disabled")) }
-            wake()
+            wake(refreshAuth: true)
+            return switched ? .switched : .accepted
         }
     }
 
@@ -52,7 +55,7 @@ extension MobileSyncEngine {
             if let live = record { r = live }
             guard cache.current(userId: userId, sessionId: session.id) == jwt else { return nil }
             if let key = r.attempts[.link]?.key, !tried.contains(mobileHash(Data(jwt.utf8))) {
-                authRequests.remove(key)
+                refreshedAttempts.remove(key)
             }
             r.authBlock = nil
             if r.confirmed?.verified == false && !tried.contains(mobileHash(Data(jwt.utf8))) {
@@ -76,7 +79,7 @@ extension MobileSyncEngine {
             engine.cache.set(jwt, userId: userId, sessionId: session.id)
             if engine.cache.current(userId: userId, sessionId: session.id) == jwt {
                 if let key = engine.record?.attempts[.link]?.key, !engine.tried.contains(mobileHash(Data(jwt.utf8))) {
-                    engine.authRequests.remove(key)
+                    engine.refreshedAttempts.remove(key)
                 }
                 engine.record?.authBlock = nil
             }
@@ -100,7 +103,7 @@ extension MobileSyncEngine {
     func rejectLink(_ error: HightouchPushJWTError, key: String) {
         guard let session = record?.session else { return }
         record?.authBlock = error
-        guard authRequests.insert(key).inserted else {
+        guard refreshedAttempts.insert(key).inserted else {
             settle(.authenticationFailed(error))
             notifyAuth(session.userId, error, .link, .rejected)
             return
@@ -108,21 +111,30 @@ extension MobileSyncEngine {
         refreshBlock(session, error: error)
     }
 
-    func recoverAuthBlock() {
+    func recoverAuthBlock(explicit: Bool) {
         guard authRequest == nil, host.gate().open, let r = record, let session = r.session,
               let error = r.authBlock else { return }
-        if error == .missing && authRequests.insert("launch:" + session.id).inserted {
+        let firstWake = recoveredSession != session.id
+        recoveredSession = session.id
+        if error == .missing && firstWake {
+            // prepareLink will ask the provider once, or retry unauthenticated
+            // once. A rejection of this retry must not start another refresh.
+            if let key = r.attempts[.link]?.key { refreshedAttempts.insert(key) }
             record?.authBlock = nil
             persist()
             return
         }
-        refreshBlock(session, error: error)
+        if firstWake || explicit {
+            refreshBlock(session, error: error)
+        } else {
+            notifyAuth(session.userId, error, .link, .rejected)
+        }
     }
 
     private func refreshBlock(_ session: MobileSession, error: HightouchPushJWTError) {
         let id = mobileID()
         authRequest = id
-        _ = authRequests.insert("launch:" + session.id)
+        recoveredSession = session.id
         cache.token(userId: session.userId, sessionId: session.id, explicit: nil,
                     delegate: host.delegate(), reason: .rejected(error)) { [weak self] jwt in
             guard let self, self.authRequest == id, self.record?.session?.id == session.id else { return }
@@ -137,18 +149,31 @@ extension MobileSyncEngine {
         }
     }
 
+    struct AuthNotice: Hashable {
+        let session: String?
+        let generation: String?
+        let userHash: String
+        let error: HightouchPushJWTError
+        let operation: HightouchPushAuthFailure.Operation
+        let disposition: HightouchPushAuthFailure.Disposition
+    }
+
     func notifyAuth(_ user: String, _ error: HightouchPushJWTError, _ operation: HightouchPushAuthFailure.Operation,
                     _ disposition: HightouchPushAuthFailure.Disposition) {
         let session = record?.session?.id
         let generation = record?.generation
-        let key = (session ?? "") + mobileHash(Data(user.utf8)) + error.rawValue
-        guard host.delegate() != nil, notified.insert(key).inserted else { return }
+        guard host.delegate() != nil else { return }
+        let notice = AuthNotice(session: session, generation: generation, userHash: mobileHash(Data(user.utf8)),
+                                error: error, operation: operation, disposition: disposition)
         let failure = HightouchPushAuthFailure(userId: user, error: error, operation: operation,
                                              disposition: disposition, deviceIsLinkPending: record?.intent != nil)
         DispatchQueue.main.async { [weak self, host, epoch] in
-            guard let view = self?.view, view.epoch == epoch, view.record?.generation == generation,
-                  view.record?.session?.id == session, host.gate().open else { return }
-            host.delegate()?.hightouchPush(didFailAuthentication: failure)
+            let gate = host.gate()
+            guard let self, let delegate = host.delegate(), gate.enabled, operation != .link || gate.collection else { return }
+            let view = self.view
+            guard view.epoch == epoch, view.record?.generation == generation,
+                  view.record?.session?.id == session, self.notified.insert(notice).inserted else { return }
+            delegate.hightouchPush(didFailAuthentication: failure)
         }
     }
 }

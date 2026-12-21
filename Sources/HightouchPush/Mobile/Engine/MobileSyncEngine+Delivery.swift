@@ -2,15 +2,20 @@ import Foundation
 
 extension MobileSyncEngine {
     var scheduler: MobileScheduler {
-        MobileScheduler(now: runtime.now(), launch: runtime.launch, gate: host.gate(),
-                        metadata: runtime.metadata(), interval: host.interval, parked: parked,
-                        configurationBlocked: configurationBlock != nil)
+        let now = runtime.now()
+        return MobileScheduler(now: now, launch: runtime.launch, gate: host.gate(),
+                               metadata: runtime.metadata(), interval: host.interval, parked: parked,
+                               configurationBlocked: configurationBlock.map { $0 > now } ?? false)
     }
 
     func drive() {
         guard initialized, unavailable == nil, flight == nil, var r = record else { return }
+        if let deadline = configurationBlock, deadline <= runtime.now() { configurationBlock = nil }
         let plan = scheduler
         if plan.gate.enabled, var legacy = r.legacy, !legacy.sent, r.state == .confirmed || r.wipe != nil {
+            if legacy.token == nil, let token = r.observed, token.hash == r.acknowledged?.hash {
+                legacy.token = token.value
+            }
             legacy.sent = true
             r.legacy = .init(deviceId: legacy.deviceId, token: nil, sent: true)
             record = r
@@ -19,14 +24,20 @@ extension MobileSyncEngine {
                 host.cleanup(environment, legacy)
             }
         }
-        if plan.gate.open && r.wipe == nil && !requestedToken &&
+        if plan.gate.open && !r.retired && r.wipe == nil && !requestedToken &&
             (r.snapshot.map { $0.providerStatus != "active" } == true ||
              (r.observed?.launch != runtime.launch && (r.observed == nil || r.observed?.hash != r.acknowledged?.hash))) {
             requestedToken = true
-            DispatchQueue.main.async { [host] in host.requestToken() }
+            DispatchQueue.main.async { [weak self, host, epoch, generation = r.generation] in
+                guard let view = self?.view, view.epoch == epoch, view.unavailable == nil,
+                      let live = view.record, live.generation == generation, !live.retired,
+                      live.wipe == nil, host.gate().open else { return }
+                host.requestToken()
+            }
         }
         let next = plan.next(r)
-        if r.wipe == nil && r.logout == nil && !pendingConsent.isEmpty && next != .probe(.intent) {
+        // Resolve evidence before another write can alter the snapshot.
+        if !next.isProbe && r.wipe == nil && r.logout == nil && !pendingConsent.isEmpty {
             return driveConsent()
         }
         switch next {
@@ -93,9 +104,14 @@ extension MobileSyncEngine {
             let allowed = self.queue.sync { () -> Bool in
                 guard self.flight == id, let live = self.record, self.verifyCredential() else { return false }
                 let gate = self.host.gate()
+                if action == nil, let rejection = self.consentRejection(request, gate: gate) {
+                    self.flight = nil
+                    self.flightConsent = nil
+                    completion(rejection)
+                    return false
+                }
                 guard live.generation == generation, live.environment.key == environment.key,
-                      gate.enabled, (!ordinary || (gate.open && live.revision == revision && live.observed?.hash == observed)),
-                      (action != nil || self.consentAllowed(request, gate: gate)) else {
+                      gate.enabled, (!ordinary || (gate.open && live.revision == revision && live.observed?.hash == observed)) else {
                     self.flight = nil
                     self.flightConsent = nil
                     if action == nil { completion(.failure(code: "superseded", status: 400, retryAfter: nil)) }
@@ -130,7 +146,7 @@ extension MobileSyncEngine {
         switch response {
         case .ambiguous:
             backoff(actual)
-            if probe, let attempt, attempt.phase == .conflict { countConflict(attempt, code: "probe_failed") }
+            if probe { countFailedProbe(attempt, code: "probe_failed") }
         case .failure(let code, let status, let retryAfter):
             handleError(code, status: status, after: retryAfter, op: actual, attempt: attempt, jwt: jwt)
         case .success(let envelope):
@@ -144,10 +160,9 @@ extension MobileSyncEngine {
             if probe {
                 record?.stateProbe = nil
                 record?.logout?.probe = false
-                if r.snapshot != snapshot && blockedProbe {
+                if r.stateProbe == .ordinary && blockedProbe && r.snapshot != record?.snapshot {
+                    for key in r.blocked.keys { record?.conflicts[key] = nil }
                     record?.blocked.removeAll()
-                    record?.conflicts.removeAll()
-                    blockedProbe = false
                 }
             }
             if let attempt {
@@ -161,7 +176,8 @@ extension MobileSyncEngine {
             if let warning { notifyAuth(session.userId, warning, .link, .acceptedWithWarning) }
             settle(.linked(verified: link.verified, warning: warning))
         }
-        if r.acknowledged?.time != record?.acknowledged?.time || r.link?.key != record?.link?.key && record?.link != nil {
+        if (record?.acknowledged != nil && r.acknowledged != record?.acknowledged) ||
+            (record?.link != nil && r.link?.key != record?.link?.key) {
             DispatchQueue.main.async { [host] in host.identityChanged() }
         }
         drive()
@@ -196,7 +212,9 @@ extension MobileSyncEngine {
     func scheduleTimer() {
         guard host.gate().enabled, let record else { return }
         let now = runtime.now()
-        guard let date = record.floors.values.filter({ $0 > now }).min() else { return }
+        var deadlines = record.floors.values.filter { $0 > now }
+        if let date = configurationBlock, date > now, date != .distantFuture { deadlines.append(date) }
+        guard let date = deadlines.min() else { return }
         let id = mobileID()
         timer = id
         runtime.delay(date.timeIntervalSince(now)) { [weak self] in

@@ -101,14 +101,20 @@ committed: the SDK never automatically repeats it, and a later read cannot prove
 
 ### Cutover and deletion
 
+**Release note — breaking change when opting into Mobile:** `context.device.token`
+is omitted from all analytics events on that `Analytics` instance, including custom
+events and push engagement. If your warehouse queries use the APNs token to group
+events by installation, switch to `context.htevents.device_id` before cutover.
+Legacy instances still include the token when available.
+
 The installation gets a new device ID and a device-only Keychain secret. The SDK
 seeds an existing signed-in user once only with in-place upgrade evidence. A fresh OS
 callback is required to claim a token. Registration requests a marketing pause only
 if sign-in is pending; guest topic defaults apply otherwise, subject to server policy.
-Legacy preferences are not migrated. The one-time legacy `deleted` event (with the
-old ID and token) also appears in the warehouse; ordinary token lifecycle operations
-use the Mobile API, while engagement remains on analytics. Heartbeats use the last
-acknowledged upload. Push-enabled analytics carries `context.htevents.device_id`.
+Legacy preferences are not migrated. The one-time legacy `deleted` event still
+sends the old ID and, when available, the token in event properties to the warehouse.
+Ordinary token lifecycle operations use the Mobile API, while engagement remains
+on analytics. Heartbeats use the last acknowledged upload.
 
 `logout()` unlinks the device. `wipeData()` disables collection and requests
 revocation; use `dataDeletionStatus` or the auth delegate to observe completion.

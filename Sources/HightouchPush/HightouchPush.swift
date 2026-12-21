@@ -61,6 +61,7 @@ public final class HightouchPush {
     private static var _currentUserId: String?
     #if os(iOS) || targetEnvironment(macCatalyst)
     private static var foregroundHeartbeatObserverToken: NSObjectProtocol?
+    private static var protectedDataObserverToken: NSObjectProtocol?
     #endif
 
     /// Set by `identify(...)` so the next `register` re-uploads even within the heartbeat interval
@@ -143,31 +144,19 @@ public final class HightouchPush {
     }
 
     private static func initInternal(analytics: Analytics, config: HightouchPushConfig) {
+        let config = normalizeConfig(config)
         _analytics = analytics
-        _config = normalizeConfig(config)
+        _config = config
         _apnsToken = UserDefaults.standard.data(forKey: apnsTokenKey)
-        let binding = configureMobile(analytics: analytics, config: normalizeConfig(config))
+        let binding = configureMobile(analytics: analytics, config: config)
         _currentUserId = binding.key == nil ? analytics.userId : nil
-        // Arm the device-token plugin from the cache so events fired before the OS
-        // re-delivers the token (e.g. a cold-start notification-tap open) still carry it.
-        if let token = _apnsToken {
+        let plugin = analytics.find(pluginType: DeviceIdPlugin.self) ?? DeviceIdPlugin()
+        plugin.bind(binding, legacyStore: deviceIdStore)
+        if plugin.analytics == nil { analytics.add(plugin: plugin) }
+        // Only legacy events carry the cached APNs token before the OS re-delivers it.
+        if !binding.mobile, let token = _apnsToken {
             analytics.setDeviceToken(hexEncode(token))
         }
-        if binding.mobile && analytics.find(pluginType: DeviceToken.self) == nil {
-            analytics.add(plugin: DeviceToken())
-        }
-        let plugin = analytics.find(pluginType: DeviceIdPlugin.self) ?? DeviceIdPlugin()
-        let selected = binding.key != nil || binding.reason != nil
-        plugin.bind(redactToken: { [weak engine = binding.engine] in selected || engine?.view.legacy == false }) {
-            [deviceIdStore, weak engine = binding.engine, key = binding.key] in
-            guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
-            if selected || engine?.view.legacy == false {
-                guard let key, let view = engine?.view, view.record?.environment.key == key else { return nil }
-                return view.deviceId
-            }
-            return deviceIdStore.getOrCreate()
-        }
-        if plugin.analytics == nil { analytics.add(plugin: plugin) }
         configureBadgeFeatures(config: config)
         configureForegroundHeartbeat()
         // Late initialization misses the current session's didBecomeActive notification.
@@ -423,12 +412,17 @@ extension HightouchPush {
                 completion?(.unavailable(binding.failure))
                 return
             }
-            guard validMobileUser(userId) else { completion?(.unavailable(.invalidUserId)); return }
-            if let jwt, !JWTCache.valid(jwt) { completion?(.authenticationFailed(.invalid)); return }
-            if binding.record?.desired?.matches(userId) == false { analytics.reset() }
+            switch engine.identify(userId, jwt: jwt, completion: completion) {
+            case .rejected: return
+            case .switched: analytics.reset()
+            case .accepted: break
+            }
             emit()
-            engine.identify(userId, jwt: jwt, completion: completion)
-            DispatchQueue.main.async { requestMobileToken() }
+            let session = engine.view.record?.desired?.id
+            DispatchQueue.main.async {
+                guard let session, engine.view.record?.desired?.id == session else { return }
+                requestMobileToken()
+            }
             return
         }
         if let current = _currentUserId, current != userId {
@@ -479,7 +473,10 @@ extension HightouchPush {
     public static func logout() {
         let binding = mobile
         if binding.mobile {
-            let signedIn = binding.record?.desired != nil
+            // Before first unlock the push record may be unreadable even
+            // though analytics still holds the previous user's identity.
+            let record = binding.record
+            let signedIn = record?.desired != nil || (record == nil && analytics.userId != nil)
             binding.engine?.logout()
             if signedIn { resetLocalUser() }
             return
@@ -619,7 +616,7 @@ extension HightouchPush {
     // iOS also posts didBecomeActive when the system permission alert closes.
     static func configureForegroundHeartbeat() {
         guard foregroundHeartbeatObserverToken == nil else { return }
-        _ = NotificationCenter.default.addObserver(
+        protectedDataObserverToken = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
         ) { _ in
             if mobile.mobile { mobile.engine?.trigger() }

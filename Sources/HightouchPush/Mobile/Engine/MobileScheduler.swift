@@ -40,7 +40,7 @@ struct DeviceMetadata {
         if TimeZone.knownTimeZoneIdentifiers.contains(zone) { fields["timezone"] = zone }
         fields["osNotificationPermission"] = HightouchPush.cachedNotificationPermission?.rawValue
         return Self(fields: fields.filter { _, value in
-            (1...256).contains(value.utf16.count) && value.rangeOfCharacter(from: .controlCharacters) == nil
+            (1...256).contains(value.utf16.count) && !hasControlCharacters(value)
         })
     }
 }
@@ -62,6 +62,11 @@ struct MobileGate {
 struct MobileScheduler {
     enum Action: Equatable {
         case write(MobileOperation), probe(MobileOperation?), finishLogout, finishWipe, idle
+
+        var isProbe: Bool {
+            if case .probe = self { return true }
+            return false
+        }
     }
     let now: Date
     let launch: String
@@ -152,10 +157,13 @@ struct MobileScheduler {
             }
         default: preconditionFailure("Only lifecycle writes are journaled")
         }
+        // A queued post-barrier login does not change the DELETE. A new link
+        // version, cancel target or expired receipt does require a new key.
+        let receiptLifetime: TimeInterval = op == .wipe ? 30 * 86400 : 86400
         if var old = r.attempts[op], old.generation == r.generation,
-           op == .wipe || op == .logout ||
-            (old.sessionId == r.session?.id && old.fingerprint == fingerprint && old.expectedVersion == version &&
-             now.timeIntervalSince(old.created) < 86400) {
+           old.fingerprint == fingerprint, old.expectedVersion == version, old.cancel == cancel,
+           now.timeIntervalSince(old.created) < receiptLifetime,
+           op == .wipe || op == .logout || old.sessionId == r.session?.id {
             old.phase = .uncertain
             old.lastSent = now
             old.replayed = true

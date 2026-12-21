@@ -39,6 +39,7 @@ struct MobileRecord: Codable {
         let deviceId: String
         var token: String?
         var sent = false
+        var appId: String?
     }
     struct Intent: Codable {
         let sessionId: String
@@ -55,7 +56,7 @@ struct MobileRecord: Codable {
         var launch: String?
         var hash: String { mobileHash(Data(value.utf8)) }
     }
-    struct Acknowledgement: Codable {
+    struct Acknowledgement: Codable, Equatable {
         let hash: String
         let suffix: String
         let metadataHash: String?
@@ -109,6 +110,34 @@ struct MobileRecord: Codable {
         return snapshot?.linkVersion
     }
 
+    var linkState: HightouchPushLinkState {
+        if wipe != nil { return .unavailable(.deletionPending) }
+        if logout != nil { return .unlinking }
+        guard state == .confirmed else { return .registrationRequired }
+        if let session {
+            if let link = confirmed { return .linked(userId: session.userId, verified: link.verified) }
+            return .pending(userId: session.userId, error: authBlock)
+        }
+        return guestVersion == nil ? .unlinking : .guest
+    }
+
+    func inboxFence(userId: String, token: String) -> String? {
+        guard !retired, let session, session.matches(userId), let link = confirmed,
+              logout == nil, wipe == nil, let ack = acknowledged,
+              ack.hash == mobileHash(Data(token.utf8)), observed?.hash == ack.hash else { return nil }
+        return [generation, session.id, link.key, ack.hash].joined(separator: ":")
+    }
+
+    func tombstone(_ status: HightouchPushDataDeletionStatus) -> Self {
+        var dead = Self(environment: environment, deviceId: deviceId, generation: generation)
+        dead.state = .revoked
+        dead.session = wipe?.queued
+        dead.deletion = status
+        dead.floors = floors
+        dead.legacy = legacy
+        return dead
+    }
+
     mutating func beginLogout() {
         revision += 1
         defer {
@@ -133,6 +162,10 @@ struct MobileRecord: Codable {
     }
 
     mutating func beginWipe(decommission: Bool) {
+        if var pending = legacy, !pending.sent, pending.token == nil, observed?.hash == acknowledged?.hash {
+            pending.token = observed?.value
+            legacy = pending
+        }
         beginLogout()
         logout = nil
         if wipe == nil {

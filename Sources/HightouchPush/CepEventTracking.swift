@@ -77,7 +77,7 @@ enum CepEventTracking {
     static func retireLegacy(analytics: Analytics, environment: MobileEnvironment, legacy: MobileRecord.Legacy) {
         var properties: [String: Any] = [
             "channel_type": Channel.push.rawValue, "_ht_cep_source": Channel.push.source,
-            "app_id": environment.appId, "device_id": legacy.deviceId, "platform": "ios",
+            "app_id": legacy.appId ?? environment.appId, "device_id": legacy.deviceId, "platform": "ios",
             "provider_event_type": tokenDeleted
         ]
         properties["token"] = legacy.token
