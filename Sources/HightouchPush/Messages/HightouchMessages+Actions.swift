@@ -21,9 +21,23 @@ public extension HightouchMessages {
     /// Records that the user dismissed a message, then removes it from local storage. A later sync
     /// won't bring it back.
     static func trackDismissed(messageId: String) {
-        trackLifecycleEvent(providerEventType: CepEventTracking.messageDismissed, messageId: messageId)
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
-        removeDismissed(messageId: messageId)
+        removeDismissed(messageId: messageId) {
+            trackLifecycleEvent(providerEventType: CepEventTracking.messageDismissed, messageId: messageId)
+        }
+        #else
+        trackLifecycleEvent(providerEventType: CepEventTracking.messageDismissed, messageId: messageId)
+        #endif
+    }
+
+    static func trackConsumed(messageId: String, completion: ((Bool) -> Void)? = nil) {
+        #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
+        removeConsumed(messageId: messageId, completion: completion) {
+            trackLifecycleEvent(providerEventType: CepEventTracking.messageConsumed, messageId: messageId)
+        }
+        #else
+        trackLifecycleEvent(providerEventType: CepEventTracking.messageConsumed, messageId: messageId)
+        DispatchQueue.main.async { completion?(false) }
         #endif
     }
 }
