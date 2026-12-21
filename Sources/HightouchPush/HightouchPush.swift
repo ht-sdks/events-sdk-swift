@@ -619,7 +619,7 @@ extension HightouchPush {
         protectedDataObserverToken = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
         ) { _ in
-            if mobile.mobile { mobile.engine?.trigger() }
+            if mobile.mobile { mobile.engine?.trigger(refreshAuth: false) }
         }
         foregroundHeartbeatObserverToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,

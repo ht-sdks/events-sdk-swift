@@ -137,10 +137,10 @@ final class MobileSyncEngine: @unchecked Sendable {
         }
     }
 
-    func trigger() {
+    func trigger(refreshAuth: Bool = true) {
         queue.sync {
             requestedToken = false
-            wake(refreshAuth: true)
+            wake(refreshAuth: refreshAuth)
         }
     }
 

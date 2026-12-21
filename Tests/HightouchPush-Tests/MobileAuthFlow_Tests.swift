@@ -259,6 +259,8 @@ final class MobileAuthFlow_Tests: XCTestCase {
         host.delegate = { provider }
         engine.configure(environment, host: host)
         wait(for: [notified], timeout: 2)
+        engine.trigger(refreshAuth: false)
+        XCTAssertNil(engine.queue.sync { engine.authRequest })
         for fromOS in [false, true, false] {
             engine.observe("1122334455667788", fromOS: fromOS)
             XCTAssertNil(engine.queue.sync { engine.authRequest })
