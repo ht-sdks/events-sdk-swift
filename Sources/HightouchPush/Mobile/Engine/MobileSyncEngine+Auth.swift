@@ -22,7 +22,10 @@ extension MobileSyncEngine {
             }
             if let completion { waiters.append(completion) }
             guard persist() else { return .rejected }
-            if r.confirmed != nil { settle(.reusedLink) }
+            if r.confirmed?.verified == false, jwt == nil, let session = r.session,
+               host.gate().open, let delegate = host.delegate() {
+                checkForUpgrade(session, delegate: delegate)
+            } else if r.confirmed != nil { settle(.reusedLink) }
             else if r.wipe { settle(.deferred("wipe_pending")) }
             else if r.state != .confirmed { settle(.registrationRequired) }
             else if !host.gate().open { settle(.deferred("collection_disabled")) }
@@ -38,31 +41,52 @@ extension MobileSyncEngine {
             r.setSession(MobileSession(userId: userId))
             if !r.wipe && r.inFlight?.operation != .logout { cancelFlight() }
         }
-        if let jwt, let session = r.session {
-            // A setter can synchronously finish a provider request and
-            // start a link. Do not overwrite its evidence with `r`.
-            record = r
-            cache.set(jwt, userId: userId, sessionId: session.id)
-            if let live = record { r = live }
-            guard cache.current(userId: userId, sessionId: session.id) == jwt else { return nil }
-            refreshed = false
-            r.authBlock = nil
-        }
         r.failures[.intent] = nil
         r.failures[.link] = nil
+        // A setter can synchronously finish a provider request and start a link.
+        // Publish the session to the writer first; don't overwrite its evidence.
         record = r
-        return r
+        if let jwt, let session = r.session, !supplyJWT(jwt, for: session) { return nil }
+        return record
     }
 
     func setJWT(_ jwt: String, userId: String) {
         guard JWTCache.valid(jwt) else { return }
         input { engine in
             guard let session = engine.record?.session, session.matches(userId) else { return }
-            engine.cache.set(jwt, userId: userId, sessionId: session.id)
-            if engine.cache.current(userId: userId, sessionId: session.id) == jwt {
-                engine.refreshed = false
-                engine.record?.authBlock = nil
-            }
+            _ = engine.supplyJWT(jwt, for: session)
+        }
+    }
+
+    private func supplyJWT(_ jwt: String, for session: MobileSession) -> Bool {
+        cache.set(jwt, userId: session.userId, sessionId: session.id)
+        guard cache.current(userId: session.userId, sessionId: session.id) == jwt else { return false }
+        refreshed = false
+        record?.authBlock = nil
+        upgradeIfNeeded(jwt)
+        return true
+    }
+
+    private func upgradeIfNeeded(_ jwt: String) {
+        // A hold detaches the profile. Off mode can accept even a valid JWT
+        // unverified, so never start another hold for a token already sent.
+        guard record?.confirmed?.verified == false, !triedLinkJWTs.contains(mobileHash(Data(jwt.utf8))) else { return }
+        refreshed = false
+        record?.link = nil
+    }
+
+    // Only an explicit identify may ask for a new JWT on an existing link.
+    private func checkForUpgrade(_ session: MobileSession, delegate: HightouchPushAuthDelegate) {
+        guard authRequest == nil else { return }
+        let id = mobileID()
+        authRequest = id
+        cache.token(userId: session.userId, sessionId: session.id, explicit: nil,
+                    delegate: delegate, reason: .initial, refreshCached: true) { [weak self] jwt in
+            guard let self, self.authRequest == id, self.record?.session?.id == session.id else { return }
+            self.authRequest = nil
+            if let jwt, self.host.gate().open { self.upgradeIfNeeded(jwt) }
+            if self.record?.confirmed != nil { return self.settle(.reusedLink) }
+            if self.persist() { self.queue.async { self.drive() } }
         }
     }
 

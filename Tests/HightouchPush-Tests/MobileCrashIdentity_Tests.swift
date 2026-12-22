@@ -238,7 +238,7 @@ final class MobileCrashIdentity_Tests: XCTestCase {
         }
     }
 
-    func testUnverifiedLinkRemainsUnverifiedWhenReusedAcrossRestarts() throws {
+    func testUnverifiedLinkWithoutFreshJWTRemainsUnverifiedAcrossRestarts() throws {
         try sweepCrashes { f, begin in
             let id = try f.register(linked: true)
             let first = try XCTUnwrap(f.record?.confirmed)
@@ -248,11 +248,28 @@ final class MobileCrashIdentity_Tests: XCTestCase {
             try f.recover()
             XCTAssertFalse(f.inFlight, f.trace)
             XCTAssertEqual(f.record?.confirmed?.key, first.key, f.trace)
-            try f.command { f.engine.identify("A", jwt: jwt) }
+            try f.command { f.engine.identify("A") }
             XCTAssertFalse(f.inFlight, f.trace)
             XCTAssertEqual(f.record?.confirmed?.verified, false, f.trace)
             XCTAssertEqual(f.record?.confirmed?.key, f.server.devices[id]?.link, f.trace)
             XCTAssertEqual(f.server.history.filter { $0.op == .link }.count, 1, f.trace)
+        }
+    }
+
+    func testUpgradeWithCommittedLinkRecoversVerificationAcrossRestarts() throws {
+        try sweepCrashes { f, begin in
+            let id = try f.register(linked: true)
+            f.engine.identify("A", jwt: jwt)
+            try f.answer(.intent)
+            let link = try f.server.take(.link)
+            let reply = try f.server.apply(link)
+            begin()
+            try f.deliver(link, reply)
+            try f.settle([.state])
+            XCTAssertEqual(f.record?.confirmed?.key, link.key, f.trace)
+            XCTAssertEqual(f.record?.confirmed?.verified, true, f.trace)
+            XCTAssertEqual(f.server.devices[id]?.link, link.key, f.trace)
+            XCTAssertEqual(f.operations.filter { $0 == .link }.count, 2, f.trace)
         }
     }
 }

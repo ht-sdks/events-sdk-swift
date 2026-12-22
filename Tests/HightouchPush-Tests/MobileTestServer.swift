@@ -96,6 +96,7 @@ final class MobileTestServer: MobileSending {
     private var claimed = Set<String>()
     var devices = [String: Device]()
     var expiredJWT: String?
+    var verifiesJWT = true
     private struct ProfileTopic: Hashable {
         let environment: String
         let profile: Data
@@ -234,7 +235,7 @@ final class MobileTestServer: MobileSending {
                   fields["intentRequestId"] as? String == intent else { return stale }
             device.link = writeID
             device.user = try XCTUnwrap(fields["userId"] as? String)
-            device.verified = call.jwt != nil
+            device.verified = verifiesJWT && call.jwt != nil
         case .logout:
             noop = device.intent == nil && device.link == nil
             if let cancel {

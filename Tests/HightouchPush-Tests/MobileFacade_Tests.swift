@@ -403,6 +403,25 @@ extension MobileFacade_Tests {
         XCTAssertFalse(server.hasPending)
     }
 
+    @MainActor
+    func testAsyncIdentifyUpgradesUnverifiedLinkWithoutResettingAnalytics() async throws {
+        HightouchPush.initialize(analytics: analytics, config: config)
+        HightouchPush.identify(userId: "A")
+        HightouchPush.register(token: Data([0xab, 0xcd]))
+        try answer(.register)
+        try answer(.link)
+        XCTAssertEqual(HightouchPush.linkState, .linked(userId: "A", verified: false))
+        let anonymousId = analytics.anonymousId
+        async let upgrade = HightouchPush.identify(userId: "A", jwt: "replacement.b.c")
+        try answer(.intent)
+        XCTAssertEqual(try answer(.link).jwt, "replacement.b.c")
+        let result = await upgrade
+        XCTAssertEqual(result, .linked(verified: true))
+        XCTAssertEqual(HightouchPush.linkState, .linked(userId: "A", verified: true))
+        XCTAssertEqual(analytics.anonymousId, anonymousId)
+        XCTAssertFalse(server.hasPending)
+    }
+
     func testMobileIdentifyRechecksLockedStorageBeforeChangingAnalytics() async {
         var locked = true
         HightouchPush.testingRuntime?.records = MobileRecordStore { [directory] in

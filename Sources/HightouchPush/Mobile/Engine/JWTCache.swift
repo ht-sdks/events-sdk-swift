@@ -122,7 +122,8 @@ final class JWTCache {
     }
 
     func token(userId: String, sessionId: String, explicit: String?, delegate: HightouchPushAuthDelegate?,
-               reason: HightouchPushJWTRequestReason, completion: @escaping (String?) -> Void) {
+               reason: HightouchPushJWTRequestReason, refreshCached: Bool = false,
+               completion: @escaping (String?) -> Void) {
         bind(userId, sessionId)
         if let explicit {
             guard usable(explicit) else { return completion(nil) }
@@ -134,7 +135,7 @@ final class JWTCache {
             return completion(cached?.jwt)
         }
         var requestReason = reason
-        if let cached {
+        if let cached, !refreshCached {
             guard let expiry = cached.expiry, expiry <= now().timeIntervalSince1970 + 60 else {
                 return completion(cached.jwt)
             }

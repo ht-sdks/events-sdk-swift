@@ -84,6 +84,7 @@ extension MobileSyncEngine {
         }
         let id = mobileID()
         flight = id
+        if request.operation == .link, let jwt { triedLinkJWTs.insert(mobileHash(Data(jwt.utf8))) }
         task = runtime.client.send(request, environment: r.environment, credential: credential, jwt: jwt) { [weak self] result in
             self?.queue.async { [weak self] in
                 guard let self, self.flight == id else { return }

@@ -59,6 +59,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var flightConsent: ((MobileResponse) -> Void)?
     var timer: String?
     var authRequest: String?
+    var triedLinkJWTs = Set<String>()
     var refreshed = false
     var retryKey: String?
     var recoveredSession: String?
@@ -350,6 +351,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     func resetAuth(clearCache: Bool = true) {
         authRequest = nil
         if clearCache {
+            triedLinkJWTs.removeAll()
             refreshed = false
             recoveredSession = nil
         }

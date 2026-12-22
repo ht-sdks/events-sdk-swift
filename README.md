@@ -82,6 +82,10 @@ never start the Mobile engine. Other platforms report `.unavailable(.unsupported
   sign-in. Implement `HightouchPushAuthDelegate.hightouchPushJWT(forUserId:reason:)`
   for unattended recovery, including after relaunch. A rejected link stays pending;
   an accepted warning is a completed, unverified operation.
+- To upgrade an unverified link, supply a fresh JWT through `identify` or `setJWT`.
+  Calling `identify` without a JWT can also request one from the delegate. The SDK
+  remembers tried tokens in memory for the current sign-in so an unverified reply
+  doesn't trigger another link attempt with the same token. No logout is required.
 
 When you already have a JWT, use the async overload. Reusing an existing link
 does **not** verify the supplied JWT.

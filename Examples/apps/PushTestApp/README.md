@@ -116,8 +116,10 @@ in-memory JWT before testing with no token.
   ID equal to the registration idempotency key, then PUT link without another intent.
   With Enforce and no JWT, log out while pending and confirm DELETE cancels the intent.
 - **Link:** with no JWT, Off accepts unverified, Warn adds a warning, Enforce rejects.
-  Retry a pending sign-in with a valid JWT. Identify the linked user again: `reusedLink`
-  is not fresh verification. Check inbox sync waits for confirmed link and token. A real
+  Retry a pending sign-in with a valid JWT. For an unverified link, switch to Enforce
+  and identify the same user with a fresh JWT: expect one new intent and a verified
+  link without logging out. Identify the verified user again: `reusedLink` is not
+  fresh verification. Check inbox sync waits for confirmed link and token. A real
   APNs rotation advances `tokenVersion` without losing the link; simulated pushes alone
   don't establish ownership.
 - **Consent:** as guest, change each topic, link a user, then log out. Read again:

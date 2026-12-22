@@ -187,41 +187,118 @@ final class MobileAuthFlow_Tests: XCTestCase {
         wait(for: [done], timeout: 3)
     }
 
-    func testReusingUnverifiedLinkNeverClaimsToVerifyANewJWT() throws {
-        func assertReused(_ token: String? = nil) throws {
-            let key = try XCTUnwrap(engine.view.record?.confirmed?.key)
-            let done = expectation(description: "existing link reused")
-            engine.identify("A", jwt: token) { result in
-                XCTAssertEqual(result, .reusedLink)
-                done.fulfill()
-            }
-            wait(for: [done], timeout: 2)
-            XCTAssertEqual(engine.view.record?.confirmed?.key, key)
-            XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+    private func assertReused(_ token: String? = nil) throws {
+        let key = try XCTUnwrap(engine.view.record?.confirmed?.key)
+        let done = expectation(description: "existing link reused")
+        engine.identify("A", jwt: token) { result in
+            XCTAssertEqual(result, .reusedLink)
+            done.fulfill()
         }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(engine.view.record?.confirmed?.key, key)
+        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+        XCTAssertFalse(api.hasPending)
+    }
 
-        let first = expectation(description: "new unverified link")
+    private func link(_ token: String? = nil, verified: Bool = false) throws {
+        let done = expectation(description: "new link acknowledged")
+        engine.identify("A", jwt: token) { result in
+            XCTAssertEqual(result, .linked(verified: verified))
+            done.fulfill()
+        }
+        let intent = try answer(.intent)
+        let link = try answer(.link)
+        XCTAssertEqual(link.fields["intentRequestId"] as? String, intent.key)
+        XCTAssertEqual(link.jwt, token)
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(engine.view.record?.confirmed?.verified, verified)
+    }
+
+    func testVerifiedLinkReusesExistingVerificationWithoutSendingNewJWT() throws {
+        try link(jwt, verified: true)
+        try assertReused("replacement.payload.signature")
+        engine.setJWT("another.payload.signature", userId: "A")
+        XCTAssertFalse(api.hasPending)
+        XCTAssertEqual(api.history.map(\.op), [.register, .intent, .link])
+    }
+
+    func testFreshIdentifyUpgradesUnverifiedLinkWithinSameSession() throws {
+        try link()
+        let session = try XCTUnwrap(engine.view.record?.session?.id)
+        let original = try XCTUnwrap(engine.view.record?.confirmed?.key)
+        try assertReused()
+        try link(jwt, verified: true)
+        XCTAssertEqual(engine.view.record?.session?.id, session)
+        XCTAssertNotEqual(engine.view.record?.confirmed?.key, original)
+        XCTAssertEqual(api.history.map(\.op), [.register, .intent, .link, .intent, .link])
+    }
+
+    func testSetterUpgradesOnlyTheCurrentUsersUnverifiedLink() throws {
+        try link()
+        engine.setJWT(jwt, userId: "B")
+        XCTAssertFalse(api.hasPending)
+        engine.setJWT(jwt, userId: "A")
+        XCTAssertNil(engine.view.record?.confirmed)
+        let hold = try answer(.intent)
+        let upgraded = try answer(.link)
+        XCTAssertEqual(upgraded.fields["intentRequestId"] as? String, hold.key)
+        XCTAssertEqual(upgraded.jwt, jwt)
+        XCTAssertEqual(engine.view.record?.linkState, .linked(userId: "A", verified: true))
+        XCTAssertFalse(api.hasPending)
+    }
+
+    func testOffModeNeverStartsAnotherHoldForATriedJWT() throws {
+        api.verifiesJWT = false
+        try link(jwt)
+        try assertReused(jwt)
+        let second = "second.payload.signature"
+        try link(second)
+        for tried in [second, jwt] {
+            engine.setJWT(tried, userId: "A")
+            engine.trigger()
+            try assertReused(tried)
+        }
+        XCTAssertEqual(engine.view.record?.confirmed?.verified, false)
+        XCTAssertEqual(api.history.map(\.op), [.register, .intent, .link, .intent, .link])
+        engine.logout()
+        try answer(.logout)
+        try link()
+        api.verifiesJWT = true
+        try link(jwt, verified: true)
+    }
+
+    func testOnlyExplicitIdentifyChecksDelegateForUntriedUpgradeToken() throws {
+        api.verifiesJWT = false
+        try link(jwt)
+        let provider = Provider()
+        provider.initial = jwt
+        host.delegate = { provider }
+        engine.configure(environment, host: host)
+        engine.trigger()
+        XCTAssertNil(engine.queue.sync { engine.authRequest })
+        try assertReused()
+        api.verifiesJWT = true
+        provider.initial = "fresh.payload.signature"
+        let done = expectation(description: "delegate upgraded link")
         engine.identify("A") { result in
-            XCTAssertEqual(result, .linked(verified: false))
-            first.fulfill()
+            XCTAssertEqual(result, .linked(verified: true))
+            done.fulfill()
         }
         try answer(.intent)
-        try answer(.link)
-        wait(for: [first], timeout: 2)
-        try assertReused()
-        try assertReused(jwt)
-        try assertReused("new.payload.signature")
-        XCTAssertEqual(engine.view.record?.confirmed?.verified, false)
-        XCTAssertEqual(api.history.filter { $0.op == .link }.count, 1)
+        XCTAssertEqual(try answer(.link).jwt, provider.initial)
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(engine.view.record?.confirmed?.verified, true)
+        XCTAssertFalse(api.hasPending)
     }
 
     private final class Provider: HightouchPushAuthDelegate {
+        var initial: String?
         var observe: ((HightouchPushAuthFailure) -> Void)?
         var request: ((HightouchPushJWTRequestReason) -> Void)?
         func hightouchPushJWT(forUserId userId: String, reason: HightouchPushJWTRequestReason) async -> String? {
             request?(reason)
             if reason == .rejected(.expired) { return "new.payload.signature" }
-            return nil
+            return initial
         }
         func hightouchPush(didFailAuthentication failure: HightouchPushAuthFailure) { observe?(failure) }
     }
