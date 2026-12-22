@@ -33,7 +33,11 @@ public final class HightouchPush {
 
     /// This install's device ID, or `nil` while the stored one cannot be read. Unlike the user and
     /// the token, `identify` and `logout` do not change it.
-    static var deviceId: String? { deviceIdStore.getOrCreate() }
+    static var deviceId: String? {
+        guard !Bundle.main.bundlePath.hasSuffix(".appex") else { return nil }
+        let binding = mobile
+        return binding.mobile ? binding.deviceId : deviceIdStore.getOrCreate()
+    }
     static var deviceIdStore: DeviceIdStore = .shared
     static var tokenUploadInterval: TimeInterval {
         _config?.tokenUploadInterval ?? HightouchPushConfig.defaultTokenUploadInterval
@@ -57,6 +61,7 @@ public final class HightouchPush {
     private static var _currentUserId: String?
     #if os(iOS) || targetEnvironment(macCatalyst)
     private static var foregroundHeartbeatObserverToken: NSObjectProtocol?
+    private static var protectedDataObserverToken: NSObjectProtocol?
     #endif
 
     /// Set by `identify(...)` so the next `register` re-uploads even within the heartbeat interval
@@ -139,13 +144,23 @@ public final class HightouchPush {
     }
 
     private static func initInternal(analytics: Analytics, config: HightouchPushConfig) {
+        let config = normalizeConfig(config)
+        _analytics?.onPushResume = nil
         _analytics = analytics
-        _config = normalizeConfig(config)
-        _currentUserId = analytics.userId
+        _config = config
         _apnsToken = UserDefaults.standard.data(forKey: apnsTokenKey)
-        // Arm the device-token plugin from the cache so events fired before the OS
-        // re-delivers the token (e.g. a cold-start notification-tap open) still carry it.
-        if let token = _apnsToken {
+        let binding = configureMobile(analytics: analytics, config: config)
+        if binding.mobile, let engine = binding.engine {
+            analytics.onPushResume = { [weak engine] in
+                engine?.trigger(refreshAuth: false)
+            }
+        }
+        _currentUserId = binding.key == nil ? analytics.userId : nil
+        let plugin = analytics.find(pluginType: DeviceIdPlugin.self) ?? DeviceIdPlugin()
+        plugin.bind(binding, legacyStore: deviceIdStore)
+        if plugin.analytics == nil { analytics.add(plugin: plugin) }
+        // Only legacy events carry the cached APNs token before the OS re-delivers it.
+        if !binding.mobile, let token = _apnsToken {
             analytics.setDeviceToken(hexEncode(token))
         }
         configureBadgeFeatures(config: config)
@@ -173,13 +188,12 @@ extension HightouchPush {
     /// UIApplication.shared.registerForRemoteNotifications() internally on identify(), so this
     /// callback fires automatically on every login — no manual call needed on login.
     ///
-    /// What this does:
-    /// 1. Stores the token and calls analytics.setDeviceToken(_:) on every call, so events stay
-    ///    tagged via context.device.token.
-    /// 2. Tracks a `registered` event when the token or notification permission changes, or the
-    ///    heartbeat interval elapses. `identify(...)` forces registration on login.
-    /// 3. After that login re-association, flushes it and syncs messages for the new user, whose
-    ///    inbox the gateway can't serve until the token is linked.
+    /// In Mobile mode, this callback authorizes a new registration or token rotation.
+    /// Do not call it with a cached token. Inbox sync waits for confirmation of both
+    /// the token and the user link. The token is omitted from analytics context.
+    ///
+    /// Legacy mode instead adds the token to analytics context and sends a `registered`
+    /// event on login, token or permission changes, and periodic heartbeats.
     public static func register(token: Data) {
         let previousToken = _apnsToken
         _apnsToken = token
@@ -191,16 +205,21 @@ extension HightouchPush {
         analytics.setDeviceToken(hexEncode(token))
         #endif
 
-        let forceUpload = _forceUploadNextRegister
+        let forceUpload = !mobile.mobile && _forceUploadNextRegister
         _forceUploadNextRegister = false
-        let uploaded = uploadTokenIfNeeded(token, tokenChanged: previousToken != token, forceUpload: forceUpload)
+        let uploaded = uploadTokenIfNeeded(token, tokenChanged: previousToken != token, forceUpload: forceUpload, fromOS: true)
         if uploaded && forceUpload {
             analytics.flush()
             HightouchMessages.identityDidChange()
         }
     }
 
-    private static func uploadTokenIfNeeded(_ token: Data, tokenChanged: Bool, forceUpload: Bool = false) -> Bool {
+    private static func uploadTokenIfNeeded(_ token: Data, tokenChanged: Bool, forceUpload: Bool = false, fromOS: Bool = false) -> Bool {
+        let binding = mobile
+        if binding.mobile {
+            binding.engine?.observe(hexEncode(token), fromOS: fromOS)
+            return false
+        }
         let permission = cachedNotificationPermission
         let lastReportedPermission = UserDefaults.standard.string(forKey: lastReportedOsNotificationPermissionKey)
         let now = Date().timeIntervalSince1970
@@ -360,33 +379,14 @@ extension HightouchPush {
 
     /// Identify the current user.
     ///
-    /// This is NOT the same as calling analytics.identify() directly. Beyond identifying the
-    /// user, it handles two push-specific responsibilities:
+    /// Use this instead of calling `Analytics.identify` directly: it also requests
+    /// an APNs callback and updates the push identity. Switching users resets
+    /// analytics, generating a new anonymous ID.
     ///
-    /// 1. TOKEN RE-REGISTRATION — calls UIApplication.shared.registerForRemoteNotifications()
-    ///    internally. This causes iOS to re-fire didRegisterForRemoteNotificationsWithDeviceToken,
-    ///    which the developer has already wired to HightouchPush.register(token:). The result is
-    ///    a fresh track("CEP Push Token Events") event with provider_event_type "registered"
-    ///    carrying the new userId — without the
-    ///    developer needing to do anything extra on login.
-    ///
-    /// 2. USER-SWITCH — if a DIFFERENT user was previously identified, calls logout() first
-    ///    to cleanly disassociate the old user's token before identifying the new one.
-    ///    This means analytics.reset() IS called on user-switch, generating a new anonymousId.
-    ///    The anonymousId instability across user-switches is a known open question.
-    ///
-    ///   No previous user  →  registerForRemoteNotifications()
-    ///                        analytics.identify(newUserId)
-    ///
-    ///   Same user again   →  registerForRemoteNotifications()
-    ///                        analytics.identify(userId)
-    ///
-    ///   Different user    →  logout()                            (disassociate + reset)
-    ///                        registerForRemoteNotifications()
-    ///                        analytics.identify(newUserId)
-    ///
-    /// Analytics+Push customers must use HightouchPush.identify() instead of
-    /// analytics.identify() directly, so that neither of the above steps is skipped.
+    /// Mobile mode records a sign-in and links it after registration, detaching
+    /// any previous user first. To supply a JWT and observe the result, use
+    /// `await HightouchPush.identify(userId:jwt:)`. Legacy mode re-registers
+    /// the token through analytics instead.
     public static func identify(userId: String) {
         performIdentify(userId: userId) {
             analytics.identify(userId: userId)
@@ -410,7 +410,27 @@ extension HightouchPush {
 
     /// Shared push-specific identify behavior — user-switch logout and APNs token
     /// re-registration — followed by the supplied analytics identify call.
-    private static func performIdentify(userId: String, emit: () -> Void) {
+    static func performIdentify(userId: String, jwt: String? = nil, completion: MobileSyncEngine.Completion? = nil,
+                                emit: () -> Void) {
+        let binding = mobile
+        if binding.mobile || completion != nil {
+            guard let engine = binding.engine, binding.mobile else {
+                completion?(.unavailable(binding.failure))
+                return
+            }
+            switch engine.identify(userId, jwt: jwt, completion: completion) {
+            case .rejected: return
+            case .switched: analytics.reset()
+            case .accepted: break
+            }
+            emit()
+            let session = engine.view.record?.session?.id
+            DispatchQueue.main.async {
+                guard let session, engine.view.record?.session?.id == session else { return }
+                requestMobileToken()
+            }
+            return
+        }
         if let current = _currentUserId, current != userId {
             logout()
         }
@@ -436,7 +456,8 @@ extension HightouchPush {
 
     /// The userId of the currently identified user. Nil if no user is identified.
     public static var userId: String? {
-        return _currentUserId
+        let binding = mobile
+        return binding.mobile ? binding.record?.session?.userId : _currentUserId
     }
 
     /// The stable anonymous ID for this device. Generated on first launch, persists across sessions.
@@ -452,12 +473,20 @@ extension HightouchPush {
 
     /// Log out the current user.
     ///
-    /// 1. Fires track("CEP Push Token Events") with provider_event_type "disabled" so the
-    ///    token is disassociated from the current user.
-    /// 2. Calls analytics.reset(), which clears userId and generates a new anonymousId.
-    ///
-    /// Called both explicitly by the developer and internally by identify() on user-switch.
+    /// Mobile mode queues a durable unlink or cancellation, even with collection
+    /// off. Legacy mode sends a `disabled` token event instead. If signed in,
+    /// this also resets analytics and generates a new anonymous ID.
     public static func logout() {
+        let binding = mobile
+        if binding.mobile {
+            // Before first unlock the push record may be unreadable even
+            // though analytics still holds the previous user's identity.
+            let record = binding.record
+            let signedIn = record?.session != nil || (record == nil && analytics.userId != nil)
+            binding.engine?.logout()
+            if signedIn { resetLocalUser() }
+            return
+        }
         guard _currentUserId != nil else { return }
 
         if let token = _apnsToken {
@@ -498,7 +527,8 @@ extension HightouchPush {
     /// launch. Calling it again with the same value does nothing, so it is safe to call on every
     /// launch with the current consent answer.
     ///
-    /// While off, no event leaves the device and embedded messages are not fetched. Events tracked
+    /// While off, Mobile API logout, cancellation, wipe and unsubscribe remain available.
+    /// Ordinary events are suppressed and embedded messages are not fetched. Events tracked
     /// before the switch still upload. `identify`, `logout` and the APNs token are still recorded
     /// locally, and the user and anonymous id are kept.
     ///
@@ -513,6 +543,11 @@ extension HightouchPush {
         }
         let wasEnabled = analytics.dataCollectionEnabled
         analytics.dataCollectionEnabled = enabled
+        let binding = mobile
+        if binding.mobile {
+            binding.engine?.trigger()
+            return
+        }
         guard enabled, !wasEnabled else { return }
         // Registrations, identifies and logouts made while off were dropped, so send the current
         // state rather than waiting for the heartbeat. The forced register also flushes and syncs
@@ -530,22 +565,25 @@ extension HightouchPush {
     /// the user, call `setDataCollectionEnabled(false)` instead.
     ///
     /// 1. Turns data collection off and stores that choice, as `setDataCollectionEnabled(false)` does.
-    /// 2. Sends track("CEP Push Token Events") with provider_event_type "deleted" for the current
-    ///    user, so Hightouch deletes its record of this device.
+    /// 2. Queues a Mobile installation deletion, or sends a legacy `deleted` token event.
+    ///    Check `dataDeletionStatus` for the remote outcome in Mobile mode.
     /// 3. Logs out locally like `logout()`, without sending a "disabled" event: clears the user id
     ///    and generates a new anonymousId.
     ///
     /// To resume, call `setDataCollectionEnabled(true)` and then `identify`.
+    /// Mobile mode requires a fresh APNs callback after deletion.
     ///
     /// It does not delete events already delivered to your warehouse or the messages cached on
-    /// this device, and it does not change the device ID.
+    /// this device. A new Mobile installation gets a new ID; legacy mode keeps its ID.
     public static func wipeData() {
         guard isInitialized else {
             assertionFailure("[HightouchPush] Call initialize() before using the SDK.")
             return
         }
         analytics.dataCollectionEnabled = false
-        sendDeletion()
+        let binding = mobile
+        if binding.mobile { binding.engine?.logout(wipe: true) }
+        else { sendDeletion() }
         resetLocalUser()
         UserDefaults.standard.removeObject(forKey: lastTokenUploadAtKey)
         UserDefaults.standard.removeObject(forKey: lastReportedOsNotificationPermissionKey)
@@ -584,6 +622,11 @@ extension HightouchPush {
     // iOS also posts didBecomeActive when the system permission alert closes.
     static func configureForegroundHeartbeat() {
         guard foregroundHeartbeatObserverToken == nil else { return }
+        protectedDataObserverToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { _ in
+            if mobile.mobile { mobile.engine?.trigger(refreshAuth: false) }
+        }
         foregroundHeartbeatObserverToken = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
@@ -594,6 +637,7 @@ extension HightouchPush {
     }
 
     static func handleForegroundHeartbeat() {
+        if mobile.mobile { mobile.engine?.trigger() }
         refreshNotificationPermission()
     }
     #else
