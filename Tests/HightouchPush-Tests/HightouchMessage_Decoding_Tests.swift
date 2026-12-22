@@ -76,6 +76,34 @@ final class HightouchMessage_Decoding_Tests: XCTestCase {
         XCTAssertEqual(reencoded["aBrandNewServerField"], raw["aBrandNewServerField"])
     }
 
+    // MARK: - attributionId
+
+    func testAttributionIdDecodesFromTheTopLevelKeyAndSurvivesPersistence() throws {
+        let raw = try makeJSON(#"{"messageId":"msg_1","attributionId":"6f1c2b9e-7a43-4d0e-9a51-3f8e2c1d0b7a"}"#)
+        let message = try HightouchMessage(raw: raw)
+
+        XCTAssertEqual(message.attributionId, "6f1c2b9e-7a43-4d0e-9a51-3f8e2c1d0b7a")
+        XCTAssertEqual(message.raw["attributionId"]?.stringValue, "6f1c2b9e-7a43-4d0e-9a51-3f8e2c1d0b7a")
+
+        let decoded = try HightouchMessage.decode(payload: try message.payloadData())
+        XCTAssertEqual(decoded.attributionId, "6f1c2b9e-7a43-4d0e-9a51-3f8e2c1d0b7a")
+        XCTAssertEqual(decoded, message)
+    }
+
+    func testAttributionIdMissingEmptyOrMistypedIsNilAndAbsentFromRaw() throws {
+        let missing = try HightouchMessage(raw: try makeJSON(#"{"messageId":"msg_1"}"#))
+        XCTAssertNil(missing.attributionId)
+        XCTAssertNil(missing.raw["attributionId"])
+
+        XCTAssertNil(try HightouchMessage(raw: try makeJSON(#"{"messageId":"msg_1","attributionId":""}"#)).attributionId)
+        XCTAssertNil(try HightouchMessage(raw: try makeJSON(#"{"messageId":"msg_1","attributionId":42}"#)).attributionId)
+    }
+
+    func testAttributionIdInsideMessageContextIsNotReadAsTheTopLevelField() throws {
+        let message = try HightouchMessage(raw: try makeJSON(#"{"messageId":"msg_1","messageContext":{"attributionId":"ctx"}}"#))
+        XCTAssertNil(message.attributionId)
+    }
+
     func testMissingMessageIdThrows() throws {
         let raw = try makeJSON(#"{"messageType":"embedded"}"#)
         XCTAssertThrowsError(try HightouchMessage(raw: raw)) { error in

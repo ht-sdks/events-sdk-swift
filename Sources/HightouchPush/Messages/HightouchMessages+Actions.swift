@@ -4,24 +4,36 @@ import Hightouch
 public extension HightouchMessages {
 
     /// Records a message impression. Call when the message is actually visible, not when it's fetched.
-    static func trackImpression(messageId: String) {
-        trackLifecycleEvent(providerEventType: CepEventTracking.messageDisplayed, messageId: messageId)
+    /// `attributionId` defaults to the cached message's own value; pass one to override it.
+    static func trackImpression(messageId: String, attributionId: String? = nil) {
+        trackLifecycleEvent(
+            providerEventType: CepEventTracking.messageDisplayed,
+            messageId: messageId,
+            attributionId: attributionId
+        )
     }
 
     /// Records a click. The host performs whatever the tap does; `identifier` names what was
-    /// tapped and defaults to `"default"`, as a push body tap does.
-    static func trackClick(messageId: String, identifier: String? = nil) {
+    /// tapped and defaults to `"default"`, as a push body tap does. `attributionId` defaults to the
+    /// cached message's own value; pass one to override it.
+    static func trackClick(messageId: String, identifier: String? = nil, attributionId: String? = nil) {
         trackLifecycleEvent(
             providerEventType: CepEventTracking.messageClicked,
             messageId: messageId,
+            attributionId: attributionId,
             extraProperties: ["action": ["identifier": identifier ?? "default"]]
         )
     }
 
     /// Records that the user dismissed a message, then removes it from local storage. A later sync
-    /// won't bring it back.
-    static func trackDismissed(messageId: String) {
-        trackLifecycleEvent(providerEventType: CepEventTracking.messageDismissed, messageId: messageId)
+    /// won't bring it back. `attributionId` defaults to the cached message's own value; pass one to
+    /// override it.
+    static func trackDismissed(messageId: String, attributionId: String? = nil) {
+        trackLifecycleEvent(
+            providerEventType: CepEventTracking.messageDismissed,
+            messageId: messageId,
+            attributionId: attributionId
+        )
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
         removeDismissed(messageId: messageId)
         #endif
@@ -54,25 +66,44 @@ private extension HightouchMessages {
     }
 
     static func messageContext(forMessageId messageId: String) -> [String: Any] {
-        message(withId: messageId)?.raw["messageContext"]?.dictionaryValue ?? [:]
+        messageContext(of: message(withId: messageId))
+    }
+
+    static func messageContext(of message: HightouchMessage?) -> [String: Any] {
+        message?.raw["messageContext"]?.dictionaryValue ?? [:]
     }
 
     static func trackLifecycleEvent(
         providerEventType: String,
         messageId: String,
+        attributionId explicitAttributionId: String?,
         extraProperties: [String: Any] = [:]
     ) {
         guard canTrack else { return }
 
+        let cached = message(withId: messageId)
+        var context = messageContext(of: cached)
+
         var properties = extraProperties
         properties["provider_event_type"] = providerEventType
         properties["message_id"] = messageId
+        if let attributionId = nonEmpty(explicitAttributionId) ?? cached?.attributionId {
+            properties["attribution_id"] = attributionId
+            // The warehouse snake-cases echoed context keys, so a context `attributionId` would
+            // collide with the `attribution_id` property.
+            context["attributionId"] = nil
+        }
 
         CepEventTracking.track(
             name: CepEventTracking.engagementEvents,
             properties: properties,
-            messageContext: messageContext(forMessageId: messageId),
+            messageContext: context,
             channel: .inApp
         )
+    }
+
+    static func nonEmpty(_ value: String?) -> String? {
+        guard let value = value, !value.isEmpty else { return nil }
+        return value
     }
 }
