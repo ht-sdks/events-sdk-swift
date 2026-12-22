@@ -4,7 +4,7 @@ This file provides instructions for AI agents working on this Swift SDK.
 
 ## Project Overview
 
-- **Language**: Swift (swift-tools-version 5.7+)
+- **Language**: Swift (swift-tools-version 5.9+)
 - **Package Manager**: Swift Package Manager (SPM)
 - **Testing**: XCTest
 - **CI**: GitHub Actions (Xcode 16.4 and 26.3 on macOS 15, Swift 6.4 on Linux)
@@ -17,7 +17,7 @@ This file provides instructions for AI agents working on this Swift SDK.
 | -------- | --------------- |
 | macOS    | 10.15           |
 | iOS      | 13.0            |
-| tvOS     | 11.0            |
+| tvOS     | 12.0            |
 | watchOS  | 7.1             |
 | Linux    | (Swift 5.10.1)  |
 
@@ -36,7 +36,7 @@ No other external dependencies. The SDK is intentionally lightweight.
 ### 1. Pre-flight Checks
 
 ```bash
-# Check Swift version (minimum 5.7 required, see Package.swift swift-tools-version)
+# Check Swift version (minimum 5.9 required, see Package.swift swift-tools-version)
 swift --version
 
 # Ensure you're at the repository root
@@ -80,7 +80,8 @@ swift test
 swift test --enable-test-discovery
 ```
 
-Record the number of passing tests before making any changes. As of the current codebase, the Linux test suite runs **53 tests with 0 failures**. This ensures you can verify nothing broke after upgrading.
+Record the number of passing tests before making any changes. Use the current Linux
+discovery run for its baseline; platform-gated suites have different totals.
 
 ### 3. Check Current Dependency Versions
 
@@ -165,7 +166,7 @@ swift test --filter Analytics_Tests
 swift test --filter Analytics_Tests/testTrack
 ```
 
-Compare test results to baseline (**53 tests, 0 failures** on Linux). Fix any failures before proceeding.
+Compare test results to the baseline on the same platform. Fix any failures before proceeding.
 
 ### 7. Verify CI Would Pass
 
@@ -175,6 +176,7 @@ The CI runs on two platforms. To replicate locally:
 
 ```bash
 swift build
+swift build --package-path Tests/Compatibility
 swift test
 ```
 
@@ -223,11 +225,12 @@ Runs on push/PR to `main`. Jobs:
 
 | Job                        | Runner               | What it does                                                                |
 | -------------------------- | -------------------- | --------------------------------------------------------------------------- |
-| `build_and_test_spm_mac`   | macOS 15, Xcode 16.4 | `swift build` + `swift test`                                                |
+| `build_and_test_spm_mac`   | macOS 15, Xcode 16.4 | Builds the SDK and `Tests/Compatibility`, then runs `swift test`             |
 | `build_and_test_spm_linux` | Ubuntu 24.04, Swift 6.4 | `swift build` + `swift test --enable-test-discovery`                        |
 | `build_and_test_ios`       | macOS 15, Xcode 26.3 | `xcodebuild test` on iPhone 17 Pro simulator                                |
 | `build_and_test_tvos`      | macOS 15, Xcode 26.3 | `xcodebuild test` on Apple TV simulator                                     |
 | `build_and_test_watchos`   | macOS 15, Xcode 16.4 | `xcodebuild test` on Apple Watch Series 10 (46mm) simulator                 |
+| `build_push_test_app`      | macOS 15, Xcode 26.3 | XcodeGen + unsigned simulator build of PushTestApp and its service extension |
 | `build_and_test_examples`  | macOS 15, Xcode 16.4 | Builds BasicExample, ObjCExample, UIKitExample, WeatherWidget, Mac Catalyst |
 
 ### Release Workflow (`.github/workflows/xcframework-release.yml`)
@@ -292,6 +295,31 @@ This version string is used in:
 ---
 
 ## Testing Patterns
+
+### Mobile push
+
+- Match the push app's immutable `registration_method`: `legacy` uses `mobileRegion == nil`
+  and rejects Mobile registration (`403 mobile_not_enabled`); `mobile_api` ignores all
+  legacy token events. Migrate to a new app. Never send legacy events as a fallback.
+- Never seed Mobile from Analytics or claim an address with cached APNs data. Identify
+  from the app session before the fresh OS callback. For a desired user, register with
+  `startLinkIntent: true`: `link_pending`, link version 0, intent ID = registration
+  idempotency key. PUT the link directly or DELETE to cancel. `.reusedLink` is not
+  JWT verification. Guests can choose topics; logout resets to topic defaults
+  (`opt_out` subscribed, `opt_in` unsubscribed). Keep consent versions opaque.
+- Run `swift test --filter 'Mobile|Consent|JWT|Installation'` for the injected
+  transport, storage, auth, inbox and crash tests. `swift build --package-path Tests/Compatibility`
+  checks source compatibility from outside the package. The real engine runs only
+  in iOS / Mac Catalyst host apps; use injected stores everywhere else.
+- The writer queue atomically replaces one state file: desired user, server snapshot,
+  at most one unresolved write. Persist before sending; JWTs stay in memory and the
+  installation secret in Keychain. A cancelled request may have committed. Recover
+  evidence independently of snapshot advancement. Never delay logout or wipe behind
+  ordinary work. `analytics.enabled` false → true must wake pending safety work even
+  with data collection off.
+- `build_push_test_app` generates the app and service extension from XcodeGen.
+  See `Examples/apps/PushTestApp/README.md` for TLS, local JWT, device checks and
+  dispatch in a workspace with separate legacy and Mobile apps.
 
 > **`swift test` on macOS runs ZERO iOS-gated tests.** Any test file wrapped in
 > `#if os(iOS) || targetEnvironment(macCatalyst)` contributes **nothing** to a plain `swift test`

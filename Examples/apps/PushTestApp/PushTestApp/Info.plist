@@ -24,6 +24,16 @@
 	<string>$(HIGHTOUCH_API_HOST)</string>
 	<key>HightouchAppId</key>
 	<string>$(HIGHTOUCH_APP_ID)</string>
+	<key>HightouchMobileRegion</key>
+	<string>$(HIGHTOUCH_MOBILE_REGION)</string>
+	<key>HightouchMobileBaseURLHost</key>
+	<string>$(HIGHTOUCH_MOBILE_BASE_URL_HOST)</string>
+	<key>HightouchMessagesHost</key>
+	<string>$(HIGHTOUCH_MESSAGES_HOST)</string>
+	<key>HightouchJWTHost</key>
+	<string>$(HIGHTOUCH_JWT_HOST)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connect to your local Hightouch test gateway and test token server.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

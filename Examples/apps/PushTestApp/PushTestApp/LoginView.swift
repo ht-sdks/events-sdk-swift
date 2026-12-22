@@ -2,53 +2,58 @@ import SwiftUI
 import HightouchPush
 
 struct LoginView: View {
-    @Binding var isLoggedIn: Bool
-    @Binding var isConfigured: Bool
+    @EnvironmentObject private var session: TestSession
     @State private var userId: String = ""
     @State private var showSettings = false
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                Text("Push Test App")
-                    .font(.title)
+        if let config = session.config {
+            NavigationStack {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        TextField("User ID", text: $userId)
+                            .textFieldStyle(.roundedBorder)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("login.userIdField")
+                        Button(config.fetchesJWT ? "Identify with JWT" : "Identify without fetching JWT") {
+                            session.identify(userId)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(userId.isEmpty || session.identifying)
+                        .accessibilityIdentifier("login.loginButton")
 
-                TextField("User ID", text: $userId)
-                    .textFieldStyle(.roundedBorder)
-                    .autocapitalization(.none)
-                    .autocorrectionDisabled()
-                    .padding(.horizontal)
-                    .accessibilityIdentifier("login.userIdField")
+                        if session.identifying {
+                            ProgressView("Identifying…")
+                        } else if !session.identifyResult.isEmpty {
+                            Text("Identify: \(session.identifyResult)")
+                                .font(.callout.monospaced())
+                                .accessibilityIdentifier("login.result")
+                        }
 
-                Button("Login") {
-                    let trimmed = userId.trimmingCharacters(in: .whitespaces)
-                    guard !trimmed.isEmpty else { return }
-                    HightouchPush.identify(userId: trimmed)
-                    isLoggedIn = true
+                        Button("Logout", role: .destructive) {
+                            session.cancelLogin()
+                            HightouchPush.logout()
+                            userId = ""
+                        }
+                        .accessibilityIdentifier("home.logoutButton")
+
+                        NavigationLink("Subscription consent") { ConsentView(config: config) }
+                        NavigationLink("Push data log") { SilentPushLogView() }
+
+                        HomeView(onWipe: { userId = "" })
+                            .id(config.writeKey)
+                    }
+                    .padding()
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(userId.trimmingCharacters(in: .whitespaces).isEmpty)
-                .accessibilityIdentifier("login.loginButton")
-
-                // The SDK stores the data collection choice per write key, so rebuild the panel
-                // when the settings sheet switches keys.
-                DataCollectionPanel()
-                    .id(PushTestAppConfig.writeKey)
-                    .padding(.horizontal)
-            }
-            .padding(.vertical)
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showSettings = true
-                } label: {
-                    Image(systemName: "gearshape")
+                .navigationTitle("Push Test App")
+                .toolbar {
+                    Button("Settings", systemImage: "gearshape") { showSettings = true }
                 }
+                .sheet(isPresented: $showSettings) { SettingsView() }
             }
-        }
-        .sheet(isPresented: $showSettings) {
-            SettingsView(isConfigured: $isConfigured)
+        } else {
+            SettingsView()
         }
     }
 }
