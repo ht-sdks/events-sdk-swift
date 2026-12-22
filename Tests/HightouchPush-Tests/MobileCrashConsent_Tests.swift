@@ -161,13 +161,18 @@ final class MobileCrashConsent_Tests: XCTestCase {
     func testDisabledAndCollectionOffGateConsentOrdinaryWorkAndSafety() throws {
         for disabled in [false, true] {
             try sweepCrashes { f, begin in
-                try f.register(linked: true)
+                let id = try f.register(linked: true)
                 f.inputs.enabled = !disabled
                 f.inputs.collection = disabled
                 let topic = mobileID()
                 let blocked: HightouchPushSubscriptionResult = .unavailable(disabled ? .sdkDisabled : .dataCollectionDisabled)
                 begin()
                 try f.command { f.engine.identify("B") }
+                if !disabled {
+                    try f.settle([.logout, .state])
+                    XCTAssertNil(f.server.devices[id]?.user, f.trace)
+                    XCTAssertEqual(f.record?.session?.userId, "B", f.trace)
+                }
                 f.engine.observe("bbbb", fromOS: true)
                 try f.recover()
                 let prepare = ConsentRequest.prepare(profileId: "A", topicId: topic, jwt: nil)
@@ -191,7 +196,8 @@ final class MobileCrashConsent_Tests: XCTestCase {
                 for op in [MobileOperation.logout, .wipe] {
                     f.inputs.enabled = !disabled
                     try f.command { f.engine.logout(wipe: op == .wipe) }
-                    XCTAssertEqual(f.inFlight, !disabled, f.trace)
+                    // A collection-off switch already detached A. B never linked.
+                    XCTAssertEqual(f.inFlight, !disabled && op == .wipe, f.trace)
                     if disabled {
                         f.inputs.enabled = true
                         f.inputs.collection = false

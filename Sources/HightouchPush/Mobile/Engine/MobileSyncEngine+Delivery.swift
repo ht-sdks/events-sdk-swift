@@ -24,7 +24,7 @@ extension MobileSyncEngine {
             }
         }
         let action = plan.next(r)
-        if action != .probe && !r.wipe && !r.unlinking && !pendingConsent.isEmpty { return driveConsent() }
+        if action != .probe && !r.wipe && !pendingConsent.isEmpty { return driveConsent() }
         switch action {
         case .idle:
             if authRequest == nil { settle(.deferred("pending")) }
@@ -78,7 +78,7 @@ extension MobileSyncEngine {
                 completion(rejection)
                 return
             }
-        } else if !gate.enabled || (!gate.collection && !r.wipe && !r.unlinking && r.stateProbe != .unsubscribe) {
+        } else if !gate.allows(request.operation, r) {
             return drive()
         }
         let id = mobileID()
@@ -104,6 +104,7 @@ extension MobileSyncEngine {
             backoff(op == .wipe ? .wipe : .state)
         case .failure(let code, let status, let after):
             handleError(code, status: status, after: after, op: op, jwt: jwt, retry: retry)
+            record?.reconcilePreviousAssociation()
         case .success(let envelope):
             if op == .wipe { return finishWipe(.confirmed) }
             guard let snapshot = envelope.snapshot, snapshot.deviceId == before.deviceId,
@@ -133,6 +134,7 @@ extension MobileSyncEngine {
                     current.failures[write.operation] = nil
                 }
             }
+            current.reconcilePreviousAssociation()
             record = current
             guard persist() else { return }
             if let link = current.confirmed, link.key != before.confirmed?.key, let session = current.session {
@@ -178,7 +180,7 @@ extension MobileSyncEngine {
     func backoff(_ op: MobileOperation, after: TimeInterval? = nil, pool: MobilePool? = nil) {
         retries[op, default: 0] += 1
         let count = retries[op] ?? 1
-        let safety = record?.unlinking == true || record?.wipe == true
+        let safety = record.map { $0.wipe || host.gate().requiresLogout($0) } ?? false
         let delay = RetryPolicy.delay(count, safety: safety, jitter: runtime.jitter(), retryAfter: after)
         let bucket = pool ?? .pool(op)
         let floor = max(record?.floors[bucket] ?? .distantPast, runtime.now().addingTimeInterval(delay))

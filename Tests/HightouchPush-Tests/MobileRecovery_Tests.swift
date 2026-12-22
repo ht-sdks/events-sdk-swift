@@ -510,6 +510,162 @@ final class MobileRecovery_Tests: XCTestCase {
         XCTAssertNil(f.server.devices[id])
     }
 
+    func testSwitchWithCollectionOffUnlinksPreviousUserBeforeResumingSignIn() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.inputs.collection = false
+        f.engine.identify("B")
+        try f.settle([.logout])
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertEqual(try f.records.load()?.session?.userId, "B")
+        XCTAssertFalse(f.inFlight)
+
+        f.inputs.collection = true
+        f.engine.trigger()
+        try f.answer(.intent)
+        try f.answer(.link)
+        XCTAssertEqual(f.server.devices[id]?.user, "B")
+    }
+
+    func testRejectedLogoutDoesNotBlockLogoutAtANewLinkVersion() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.inputs.collection = false
+        f.engine.identify("B")
+        try f.answer(.logout, with: .failure(code: "invalid_request", status: 400, retryAfter: nil))
+        XCTAssertFalse(f.inFlight)
+        XCTAssertEqual(f.server.devices[id]?.user, "A")
+
+        f.inputs.collection = true
+        f.engine.trigger()
+        try f.answer(.intent)
+        try f.answer(.link)
+        XCTAssertEqual(f.server.devices[id]?.user, "B")
+
+        f.inputs.collection = false
+        f.engine.identify("C")
+        try f.answer(.logout)
+        f.launch()
+        try f.settle([.state])
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertEqual(f.record?.session?.userId, "C")
+    }
+
+    func testSwitchWithCollectionOffUnlinksDuringTokenRecoveryBackoff() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.engine.observe("bbbb", fromOS: true)
+        let token = try f.server.take(.token)
+        _ = try f.server.apply(token)
+        token.reply(.ambiguous)
+        f.advance(2)
+        try f.answer(.state, with: .failure(code: "rate_limited", status: 429, retryAfter: 60))
+
+        f.inputs.collection = false
+        f.engine.identify("B")
+        try f.answer(.logout)
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertEqual(f.server.devices[id]?.token, "bbbb")
+        XCTAssertEqual(f.record?.session?.userId, "B")
+        XCTAssertFalse(f.inFlight)
+    }
+
+    func testSameUserJWTUpgradeWithCollectionOffKeepsExistingAssociation() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.inputs.collection = false
+        f.engine.setJWT("fresh.payload.signature", userId: "A")
+        XCTAssertNil(f.record?.confirmed)
+        XCTAssertFalse(f.inFlight)
+        f.launch()
+        XCTAssertFalse(f.server.hasPending)
+        XCTAssertEqual(f.server.devices[id]?.user, "A")
+    }
+
+    func testDisablingCollectionDuringRateLimitedSwitchUnlinksPreviousUser() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.engine.identify("B")
+        try f.answer(.intent, with: .failure(code: "rate_limited", status: 429, retryAfter: 60))
+        XCTAssertEqual(f.server.devices[id]?.user, "A")
+        XCTAssertFalse(f.inFlight)
+
+        f.inputs.collection = false
+        f.engine.trigger()
+        try f.answer(.logout)
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertEqual(try f.records.load()?.session?.userId, "B")
+        f.advance(60)
+        XCTAssertFalse(f.inFlight)
+
+        f.inputs.collection = true
+        f.engine.trigger()
+        try f.answer(.intent)
+        try f.answer(.link)
+        XCTAssertEqual(f.server.devices[id]?.user, "B")
+    }
+
+    func testDisablingCollectionWhileSwitchIntentCommitsDefersOnlyTheLink() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.engine.identify("B")
+        f.inputs.collection = false
+        f.engine.trigger()
+        let intent = try f.answer(.intent)
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertFalse(f.inFlight)
+
+        f.launch()
+        XCTAssertFalse(f.inFlight)
+        f.inputs.collection = true
+        f.engine.trigger()
+        let link = try f.answer(.link)
+        XCTAssertEqual(link.fields["intentRequestId"] as? String, intent.key)
+        XCTAssertEqual(f.server.devices[id]?.user, "B")
+    }
+
+    func testSwitchWithCollectionOffRecoversCommittedLogoutBeforeLinkingNewUser() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.inputs.collection = false
+        f.engine.identify("B")
+        let logout = try f.server.take(.logout)
+        _ = try f.server.apply(logout)
+        f.launch()
+        let probe = try f.answer(.state)
+        XCTAssertEqual(probe.fields["requestId"] as? String, logout.key)
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertFalse(f.inFlight)
+        XCTAssertEqual(f.record?.session?.userId, "B")
+
+        f.inputs.collection = true
+        f.engine.trigger()
+        try f.answer(.intent)
+        try f.answer(.link)
+        XCTAssertEqual(f.server.devices[id]?.user, "B")
+        XCTAssertFalse(f.inFlight)
+    }
+
+    func testSignInWithCollectionOffPreservesRateLimitedLogoutAcrossRestart() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.inputs.collection = false
+        f.engine.logout()
+        try f.answer(.logout, with: .failure(code: "rate_limited", status: 429, retryAfter: 60))
+        f.engine.identify("B")
+        XCTAssertEqual(try f.records.load()?.session?.userId, "B")
+        f.launch()
+        try f.settle([.state])
+        f.advance(59)
+        XCTAssertFalse(f.inFlight)
+        XCTAssertEqual(f.server.devices[id]?.user, "A")
+        f.advance(1)
+        try f.settle([.logout])
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertEqual(f.record?.session?.userId, "B")
+        XCTAssertFalse(f.inFlight)
+    }
+
     func testCollectionOffAndSDKDisabledGateOrdinaryWorkButOnlyDisabledDefersSafety() throws {
         for disabled in [true, false] {
             let f = try RecoveryFixture()
@@ -527,7 +683,7 @@ final class MobileRecovery_Tests: XCTestCase {
             f.inputs.enabled = !disabled
             f.inputs.collection = disabled
             f.engine.observe("bbbb", fromOS: true)
-            f.engine.identify("B")
+            f.engine.identify("A")
             XCTAssertFalse(f.inFlight)
             f.engine.logout()
             XCTAssertEqual(f.inFlight, !disabled)

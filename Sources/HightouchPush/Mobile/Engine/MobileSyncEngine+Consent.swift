@@ -59,7 +59,7 @@ extension MobileSyncEngine {
             if let expectedLinkVersion, current != expectedLinkVersion { return "not_guest" }
         } else {
             if record.wipe { return HightouchPushUnavailableReason.deletionPending.rawValue }
-            if record.unlinking { return "unlinking" }
+            if gate.requiresLogout(record) { return "unlinking" }
             if record.retired { return "registration_required" }
         }
         return nil
@@ -96,10 +96,11 @@ extension MobileSyncEngine {
     }
 
     private func enqueue(_ work: ConsentWork) {
-        guard record?.deviceId == work.context.deviceId, record?.session?.id == work.context.sessionId,
-              record?.wipe == false, record?.unlinking == false else {
+        let gate = host.gate()
+        guard let record, record.deviceId == work.context.deviceId, record.session?.id == work.context.sessionId,
+              !record.wipe, !gate.requiresLogout(record) else {
             // A probe can discover a pending unlink without invalidating the consent queue.
-            return work.complete(consentRejection(work, gate: host.gate())
+            return work.complete(consentRejection(work, gate: gate)
                 ?? .failure(code: "superseded", status: 0, retryAfter: nil))
         }
         pendingConsent.append(work)
