@@ -227,6 +227,54 @@ final class MobileReconciliation_Tests: XCTestCase {
         }
     }
 
+    func testGuestChoiceSurvivesNoopAndRotationButNotANewGuestSession() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register()
+        let topic = mobileID()
+        func read() throws -> HightouchPushSubscription {
+            var subscription: HightouchPushSubscription?
+            f.engine.submit(.guestRead(topicId: topic)) { if case .loaded(let value) = $0 { subscription = value } }
+            try f.answer(.guestRead)
+            return try XCTUnwrap(subscription)
+        }
+        let initial = try read()
+        XCTAssertEqual(initial.source, .default)
+        var saved: HightouchPushSubscription?
+        f.engine.submit(.guestWrite(topicId: topic, status: .unsubscribed, version: initial.choice.version)) { if case .saved(let value) = $0 { saved = value } }
+        let write = try f.answer(.guestWrite)
+        XCTAssertEqual(saved?.source, .explicit)
+        XCTAssertEqual(saved?.status, .unsubscribed)
+        guard case .failure("stale_consent", 409, _) = try f.server.apply(write) else {
+            return XCTFail("An accepted write must spend the displayed version")
+        }
+        let noop = try MobileRequest(.logout(.init(deviceId: id, expectedLinkVersion: 0, cancelIntent: nil)))
+        let response = try f.server.apply(.init(request: noop, environment: f.environment,
+                                                credential: write.credential, jwt: nil, reply: { _ in }))
+        guard case .success(let envelope) = response else { return XCTFail("Guest logout failed") }
+        XCTAssertEqual(envelope.receipt, noop.key)
+        XCTAssertEqual(envelope.snapshot?.linkVersion, 0)
+        XCTAssertEqual(envelope.snapshot?.stateSeq, 1)
+        f.engine.observe("bbbb", fromOS: true)
+        try f.answer(.token)
+        XCTAssertEqual(try read().status, .unsubscribed)
+        f.engine.identify("A")
+        try f.answer(.intent)
+        try f.answer(.link)
+        f.engine.logout()
+        try f.answer(.logout)
+        let current = try read()
+        XCTAssertEqual(current.source, .default)
+        XCTAssertEqual(current.status, .subscribed)
+        guard case .failure("stale_link", 409, _) = try f.server.apply(write) else {
+            return XCTFail("Previous guest session is still writable")
+        }
+        let stale = try MobileRequest(.guestWrite(.init(deviceId: id, expectedLinkVersion: XCTUnwrap(f.record?.guestVersion),
+            topicId: topic, consentStatus: .unsubscribed, expectedConsentVersion: initial.choice.version.value)))
+        guard case .failure("stale_consent", 409, _) = try f.server.apply(.init(
+            request: stale, environment: f.environment, credential: write.credential, jwt: nil, reply: { _ in }
+        )) else { return XCTFail("Previous guest's default version was accepted") }
+    }
+
     func testSeededConvergenceAfterHostChangesAndLostReplies() throws {
         for seed: UInt64 in [17, 91, 64509] {
             var state = seed

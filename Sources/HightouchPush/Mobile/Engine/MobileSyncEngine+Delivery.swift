@@ -24,6 +24,7 @@ extension MobileSyncEngine {
             }
         }
         let action = plan.next(r)
+        if action != .probe && !r.wipe && !r.unlinking && !pendingConsent.isEmpty { return driveConsent() }
         switch action {
         case .idle:
             if authRequest == nil { settle(.deferred("pending")) }
@@ -65,11 +66,19 @@ extension MobileSyncEngine {
     // Reserve, check and start on the writer. URLSession does all I/O
     // asynchronously. A cancelled task can still commit but cannot call back
     // into the next session: only the owner of this slot may finish it.
-    func transmit(_ request: MobileRequest, jwt: String?,
+    func transmit(_ request: MobileRequest, jwt: String?, consent: ConsentWork? = nil,
                   completion: @escaping (MobileResponse) -> Void) {
         guard let credential, let r = record, verifyCredential() else { return }
+        // Until credential preflight succeeds there is no possibly committed consent write.
+        flightConsent = consent?.complete
         let gate = host.gate()
-        if !gate.enabled || (!gate.collection && !r.wipe && !r.unlinking && r.stateProbe != .unsubscribe) {
+        if let consent {
+            if let rejection = consentRejection(consent, gate: gate) {
+                flightConsent = nil
+                completion(rejection)
+                return
+            }
+        } else if !gate.enabled || (!gate.collection && !r.wipe && !r.unlinking && r.stateProbe != .unsubscribe) {
             return drive()
         }
         let id = mobileID()
@@ -80,6 +89,7 @@ extension MobileSyncEngine {
                 guard let self, self.flight == id else { return }
                 self.flight = nil
                 self.task = nil
+                self.flightConsent = nil
                 completion(result)
             }
         }

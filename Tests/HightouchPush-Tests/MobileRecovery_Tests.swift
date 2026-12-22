@@ -552,6 +552,72 @@ final class MobileRecovery_Tests: XCTestCase {
         }
     }
 
+    func testCollectionOffDefersBlockedInputProbeButPermitsGuestUnsubscribeProbe() throws {
+        let f = try RecoveryFixture()
+        try f.register()
+        let topic = mobileID()
+        let done = expectation(description: "stale guest version rejected")
+        f.engine.submit(.guestRead(topicId: topic)) { result in
+            guard case .loaded(let value) = result else { return XCTFail("Expected a version") }
+            f.engine.submit(.guestWrite(topicId: topic, status: .unsubscribed, version: value.choice.version)) { result in
+                XCTAssertEqual(result, .notGuest)
+                done.fulfill()
+            }
+        }
+        let read = try f.server.take(.guestRead)
+        f.inputs.collection = false
+        read.reply(.preference("v1", status: .subscribed, source: .default))
+        try f.answer(.guestWrite, with: .failure(code: "stale_link", status: 409, retryAfter: nil))
+        try f.answer(.state)
+        wait(for: [done], timeout: 3)
+        var saved = try XCTUnwrap(f.record)
+        saved.failures[.token] = .init(input: "blocked", blocked: "invalid_request")
+        try f.records.save(saved)
+        f.launch()
+        XCTAssertFalse(f.inFlight)
+        f.inputs.collection = true
+        f.engine.trigger()
+        try f.answer(.state)
+        XCTAssertFalse(f.inFlight)
+    }
+
+    func testCollectionOffAllowsUnsubscribeAndVersionReadButDisabledAllowsNeither() throws {
+        let f = try RecoveryFixture()
+        try f.register()
+        let topic = mobileID()
+        let results = expectation(description: "every consent request settles")
+        results.expectedFulfillmentCount = 5
+        func submit(_ choice: HightouchPushSubscriptionStatus?, expected: HightouchPushSubscriptionResult) {
+            let jwt = "test.payload.signature"
+            let request = choice.map {
+                ConsentRequest.profileWrite(profileId: "A", topicId: topic, status: $0,
+                                            version: .init(external: "v1"), jwt: jwt)
+            } ?? .prepare(profileId: "A", topicId: topic, jwt: jwt)
+            f.engine.submit(request) { result in
+                XCTAssertEqual(result, expected)
+                results.fulfill()
+            }
+            f.engine.queue.sync {}
+        }
+        f.inputs.enabled = false
+        submit(nil, expected: .unavailable(.sdkDisabled))
+        submit(.unsubscribed, expected: .unavailable(.sdkDisabled))
+        XCTAssertFalse(f.inFlight)
+        f.inputs.enabled = true
+        f.inputs.collection = false
+        submit(.subscribed, expected: .unavailable(.dataCollectionDisabled))
+        XCTAssertFalse(f.inFlight)
+        let forbidden = MobileResponse.failure(code: "forbidden", status: 403, retryAfter: nil)
+        submit(nil, expected: .rejected("forbidden"))
+        let read = try f.answer(.profileRead, with: forbidden)
+        XCTAssertEqual(read.fields["intentOnly"] as? Bool, true)
+        submit(.unsubscribed, expected: .rejected("forbidden"))
+        let unsubscribe = try f.answer(.profileWrite, with: forbidden)
+        XCTAssertEqual(unsubscribe.fields["consentStatus"] as? String, "unsubscribed")
+        wait(for: [results], timeout: 3)
+        XCTAssertFalse(f.inFlight)
+    }
+
     func testInvalidProviderNeedsNewOSTokenAndHeartbeatCannotReviveIt() throws {
         let f = try RecoveryFixture()
         let id = try f.register()
