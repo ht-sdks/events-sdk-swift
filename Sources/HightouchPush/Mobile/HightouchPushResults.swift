@@ -15,6 +15,8 @@ public enum HightouchPushLinkState: Sendable, Equatable {
 
 public enum HightouchPushIdentifyResult: Sendable, Equatable {
     case linked(verified: Bool, warning: HightouchPushJWTError? = nil)
+    /// The existing link was reused. No new JWT was verified by the server.
+    case reusedLink
     case registrationRequired
     case authenticationFailed(HightouchPushJWTError)
     case deferred(String)

@@ -8,7 +8,7 @@ import XCTest
 final class MobileSafety_Tests: XCTestCase {
     private let invalid = MobileResponse.failure(code: "installation_invalid", status: 401, retryAfter: nil)
     private let occupied = MobileResponse.failure(code: "device_occupied", status: 409, retryAfter: nil)
-    private let paused = MobileResponse.failure(code: "operation_paused", status: 503, retryAfter: nil)
+    private let policyUnavailable = MobileResponse.failure(code: "policy_unavailable", status: 503, retryAfter: nil)
 
     private final class Observer: HightouchPushAuthDelegate {
         var resets = [HightouchPushInstallationResetReason]()
@@ -60,44 +60,34 @@ final class MobileSafety_Tests: XCTestCase {
             XCTAssertEqual(observer.deletions, wipe ? [.confirmed] : [])
             XCTAssertEqual(observer.tokenRequests, 0)
             XCTAssertEqual(f.record?.state, wipe ? .revoked : .invalidated)
-            XCTAssertNil(f.record?.desired)
+            XCTAssertNil(f.record?.session)
             XCTAssertNil(try f.credentials.read(f.environment.key))
             XCTAssertFalse(f.inFlight)
 
             f.engine.observe("bbbb", fromOS: true)
             let fresh = try f.answer(.register)
             XCTAssertNotEqual(fresh.credential.deviceId, old)
-            XCTAssertNil(fresh.fields["startPaused"])
+            XCTAssertNil(fresh.fields["startLinkIntent"])
             XCTAssertNotNil(f.record?.guestVersion)
             XCTAssertFalse(f.inFlight)
         }
     }
 
-    func testCredentialLossBeforeFirstRegistrationKeepsLegacyCleanupUntilReEnrollment() throws {
+    func testCredentialLossBeforeFirstRegistrationRequiresFreshCallback() throws {
         let f = try RecoveryFixture()
         let observer = Observer()
-        let legacy = UUID().uuidString
-        try legacy.write(to: f.directory.appendingPathComponent("device-id"), atomically: true, encoding: .utf8)
         f.inputs.cached = "aaaa"
         f.host.delegate = { observer }
-        var cleanups = [MobileRecord.Legacy]()
-        f.host.cleanup = { _, row in cleanups.append(row) }
         f.launch()
-        XCTAssertEqual(f.record?.legacy?.sent, false)
         try f.credentials.delete(f.environment.key)
         f.launch()
         drainCallbacks()
         XCTAssertEqual(observer.resets, [.credentialLost])
         XCTAssertEqual(f.record?.state, .invalidated)
-        XCTAssertTrue(cleanups.isEmpty)
-
+        XCTAssertFalse(f.inFlight)
         f.engine.observe("bbbb", fromOS: true)
         try f.answer(.register)
-        f.launch()
-        drainCallbacks()
-        XCTAssertEqual(cleanups.map(\.deviceId), [legacy])
-        XCTAssertEqual(cleanups.first?.token, "aaaa")
-        XCTAssertEqual(f.record?.legacy?.sent, true)
+        XCTAssertNotNil(f.record?.guestVersion)
     }
 
     func testMissingCredentialDuringWipeFailsOnceAndPermitsFreshEnrollment() throws {
@@ -115,7 +105,7 @@ final class MobileSafety_Tests: XCTestCase {
             if relaunch { f.launch() } else { f.advance(2) }
             wait(for: [failed], timeout: 3)
             XCTAssertNil(f.engine.view.unavailable)
-            XCTAssertEqual(try f.records.load(f.environment)?.state, .revoked)
+            XCTAssertEqual(try f.records.load()?.state, .revoked)
             f.engine.trigger()
             f.launch()
             drainCallbacks()
@@ -124,7 +114,7 @@ final class MobileSafety_Tests: XCTestCase {
             XCTAssertNil(f.engine.view.unavailable)
             XCTAssertEqual(f.record?.state, .revoked)
             XCTAssertEqual(f.record?.deletion, .failed("credential_lost"))
-            XCTAssertNil(f.record?.wipe)
+            XCTAssertEqual(f.record?.wipe, false)
             XCTAssertEqual(f.operations, [.register, .wipe])
             XCTAssertFalse(f.inFlight)
 
@@ -157,8 +147,8 @@ final class MobileSafety_Tests: XCTestCase {
             drainCallbacks()
             XCTAssertEqual(observer.deletions, [.failed("credential_lost")])
             XCTAssertNil(f.engine.view.unavailable)
-            XCTAssertNil(try f.records.load(f.environment))
-            XCTAssertEqual(try f.records.index().active, next)
+            XCTAssertNotEqual(try f.records.load()?.environment, f.environment)
+            XCTAssertEqual(try f.records.load()?.environment, next)
             XCTAssertFalse(f.inFlight)
             f.engine.observe("bbbb", fromOS: true)
             let registration = try f.answer(.register)
@@ -176,11 +166,12 @@ final class MobileSafety_Tests: XCTestCase {
             f.engine.logout(wipe: true)
             let wipe = try f.answer(.wipe, with: .failure(code: "stale_link", status: 409, retryAfter: nil))
             let probe = try f.answer(.state, with: response)
-            XCTAssertEqual(probe.fields["requestId"] as? String, wipe.key)
+            XCTAssertNil(probe.fields["requestId"])
+            XCTAssertNotNil(wipe.key)
             XCTAssertFalse(f.inFlight)
             XCTAssertEqual(f.record?.deletion, .pending)
             XCTAssertEqual(f.record?.state, .unconfirmed)
-            XCTAssertNotNil(try f.records.load(f.environment)?.wipe)
+            XCTAssertEqual(try f.records.load()?.wipe, true)
             if commitsLate { f.launch() }
             f.advance(599)
             f.engine.trigger()
@@ -213,14 +204,14 @@ final class MobileSafety_Tests: XCTestCase {
             else { f.engine.logout(wipe: barrier == .wipe) }
             let op: MobileOperation = barrier == .logout ? .logout : .wipe
             let first = try f.answer(op) // 409 stale_link
-            let failures: [MobileResponse] = [.ambiguous, .failure(code: "rate_limited", status: 429, retryAfter: 17), paused]
+            let failures: [MobileResponse] = [.ambiguous, .failure(code: "rate_limited", status: 429, retryAfter: 17), policyUnavailable]
             // Outlast both the conflict budget and the eight-attempt ordinary retry budget.
             for (i, delay) in [2, 17, 8, 16, 32, 60, 60, 60, 60].enumerated() {
                 let probe = try f.answer(.state, with: failures[i % failures.count])
-                XCTAssertEqual(probe.fields["requestId"] as? String, first.key)
-                let saved = try XCTUnwrap(f.records.load(f.environment))
-                XCTAssertTrue(saved.blocked.isEmpty)
-                if barrier == .logout { XCTAssertNotNil(saved.logout) }
+                XCTAssertNil(probe.fields["requestId"])
+                let saved = try XCTUnwrap(f.records.load())
+                XCTAssertTrue(saved.failures.values.compactMap(\.blocked).isEmpty)
+                if barrier == .logout { XCTAssertTrue(saved.unlinking) }
                 else { XCTAssertEqual(saved.deletion, .pending) }
                 XCTAssertEqual(try f.credentials.read(f.environment.key), credential)
                 f.advance(TimeInterval(delay - 1))
@@ -234,14 +225,14 @@ final class MobileSafety_Tests: XCTestCase {
             XCTAssertFalse(f.inFlight)
             switch barrier {
             case .logout:
-                XCTAssertNil(f.record?.logout)
+                XCTAssertEqual(f.record?.unlinking, false)
                 XCTAssertNotNil(f.record?.guestVersion)
             case .wipe:
                 XCTAssertEqual(f.record?.deletion, .confirmed)
                 XCTAssertNil(f.server.devices[id])
             case .decommission:
                 XCTAssertTrue(f.engine.view.legacy)
-                XCTAssertNil(try f.records.index().active)
+                XCTAssertNil(try f.records.load()?.environment)
                 XCTAssertNil(f.server.devices[id])
             }
         }
@@ -257,7 +248,7 @@ final class MobileSafety_Tests: XCTestCase {
             try f.answer(.wipe) // The version changed after the DELETE was sent.
             if i == 3 {
                 XCTAssertFalse(f.inFlight)
-                XCTAssertEqual(try f.records.load(f.environment)?.deletion, .pending)
+                XCTAssertEqual(try f.records.load()?.deletion, .pending)
                 XCTAssertFalse(f.engine.view.legacy)
                 f.advance(2)
             }
@@ -279,6 +270,9 @@ final class MobileSafety_Tests: XCTestCase {
         XCTAssertEqual(probe.credential, registration.credential)
         XCTAssertEqual(f.record?.state, .confirmed)
         XCTAssertEqual(f.engine.view.deviceId, registration.credential.deviceId)
+        // A conflict proves neither the token nor the original request key.
+        let update = try f.answer(.token)
+        XCTAssertEqual(update.credential, registration.credential)
         XCTAssertFalse(f.inFlight)
     }
 
@@ -294,13 +288,12 @@ final class MobileSafety_Tests: XCTestCase {
             if let probeResponse {
                 let probe = try f.answer(.state, with: probeResponse)
                 XCTAssertEqual(probe.credential, first.credential)
-                XCTAssertEqual(probe.fields["requestId"] as? String, first.key)
+                XCTAssertNil(probe.fields["requestId"])
             }
             let fresh = try f.answer(.register)
             XCTAssertNotEqual(fresh.credential.deviceId, first.credential.deviceId)
             XCTAssertNotEqual(fresh.credential.generation, first.credential.generation)
-            XCTAssertEqual(fresh.fields["startPaused"] as? Bool, true)
-            try f.answer(.intent)
+            XCTAssertEqual(fresh.fields["startLinkIntent"] as? Bool, true)
             let link = try f.answer(.link)
             XCTAssertEqual(link.jwt, jwt)
             XCTAssertEqual(f.record?.session?.id, session.id)
@@ -323,7 +316,7 @@ final class MobileSafety_Tests: XCTestCase {
         drainCallbacks()
         XCTAssertNotEqual(first.credential, second.credential)
         XCTAssertEqual(try f.credentials.read(f.environment.key), second.credential)
-        XCTAssertEqual(f.record?.blocked.values.first, "device_occupied")
+        XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, "device_occupied")
         XCTAssertEqual(reports, ["device_occupied"])
         XCTAssertFalse(f.inFlight)
     }
@@ -335,7 +328,7 @@ final class MobileSafety_Tests: XCTestCase {
         let conflict = MobileResponse.failure(code: "idempotency_conflict", status: 409, retryAfter: nil)
         let first = try f.answer(.register, with: conflict)
         let probe = try f.answer(.state) // No row exists yet: 401 installation_invalid.
-        XCTAssertEqual(probe.fields["requestId"] as? String, first.key)
+        XCTAssertNil(probe.fields["requestId"])
         let retry = try f.answer(.register)
         XCTAssertNotEqual(retry.key, first.key)
         XCTAssertEqual(retry.credential, first.credential)
@@ -351,15 +344,16 @@ final class MobileSafety_Tests: XCTestCase {
         f.engine.observe("bbbb", fromOS: true)
         let first = try f.answer(.token, with: conflict)
         let probe = try f.answer(.state)
-        XCTAssertEqual(probe.fields["requestId"] as? String, first.key)
+        XCTAssertNil(probe.fields["requestId"])
         let retry = try f.answer(.token, with: conflict)
         XCTAssertNotEqual(first.key, retry.key)
         XCTAssertEqual(try first.wire.httpBody, try retry.wire.httpBody)
+        try f.answer(.state)
         f.engine.trigger()
         drainCallbacks()
         XCTAssertFalse(f.inFlight)
         XCTAssertEqual(reports, ["idempotency_conflict"])
-        XCTAssertEqual(f.record?.blocked.values.first, "idempotency_conflict")
+        XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, "idempotency_conflict")
         f.engine.observe("cccc", fromOS: true)
         try f.answer(.token)
         XCTAssertEqual(f.server.devices[id]?.token, "cccc")
@@ -377,7 +371,7 @@ final class MobileSafety_Tests: XCTestCase {
             XCTAssertFalse(f.engine.view.legacy)
             f.advance(1)
             let retry = try f.answer(.register)
-            XCTAssertTrue(try retry.sameWrite(as: first))
+            XCTAssertEqual(try retry.wire.httpBody, try first.wire.httpBody)
             XCTAssertEqual(f.record?.state, .confirmed)
         }
     }
@@ -395,7 +389,7 @@ final class MobileSafety_Tests: XCTestCase {
         XCTAssertEqual(try f.credentials.read(f.environment.key), first.credential)
         f.advance(1)
         let retry = try f.answer(.wipe)
-        XCTAssertTrue(try retry.sameWrite(as: first))
+        XCTAssertEqual(try retry.wire.httpBody, try first.wire.httpBody)
         XCTAssertEqual(f.record?.deletion, .confirmed)
         XCTAssertNil(f.server.devices[id])
     }
@@ -420,18 +414,18 @@ final class MobileSafety_Tests: XCTestCase {
         let f = try RecoveryFixture()
         f.launch()
         f.engine.observe("aaaa", fromOS: true)
-        let first = try f.answer(.register, with: paused)
+        let first = try f.answer(.register, with: policyUnavailable)
         for delay in [2, 4, 8, 16, 32, 64, 128] {
             f.advance(TimeInterval(delay))
-            let retry = try f.answer(.register, with: paused)
-            XCTAssertTrue(try retry.sameWrite(as: first))
+            let retry = try f.answer(.register, with: policyUnavailable)
+            XCTAssertEqual(try retry.wire.httpBody, try first.wire.httpBody)
         }
         f.advance(3600)
         f.engine.observe("aaaa", fromOS: false)
         XCTAssertFalse(f.inFlight)
         f.engine.trigger()
         let resumed = try f.answer(.register)
-        XCTAssertTrue(try resumed.sameWrite(as: first))
+        XCTAssertEqual(try resumed.wire.httpBody, try first.wire.httpBody)
         XCTAssertEqual(f.record?.state, .confirmed)
     }
 
@@ -440,21 +434,20 @@ final class MobileSafety_Tests: XCTestCase {
         let id = try f.register()
         f.engine.identify("A")
         try f.answer(.intent, with: .failure(code: "invalid_request", status: 400, retryAfter: nil))
-        XCTAssertEqual(f.record?.blocked.values.first, "invalid_request")
+        XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, "invalid_request")
         f.launch()
         try f.answer(.state)
         f.engine.configure(f.environment, host: f.host)
         f.engine.trigger()
         XCTAssertFalse(f.inFlight)
-        XCTAssertEqual(f.record?.blocked.values.first, "invalid_request")
+        XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, "invalid_request")
 
-        f.server.devices[id]?.paused = true
         f.server.devices[id]?.sequence += 1
         f.launch()
         try f.answer(.state)
         try f.answer(.intent)
         try f.answer(.link)
-        XCTAssertEqual(f.record?.blocked.isEmpty, true)
+        XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).isEmpty, true)
         XCTAssertEqual(f.server.devices[id]?.user, "A")
         XCTAssertEqual(f.operations, [.register, .intent, .state, .state, .intent, .link])
         XCTAssertFalse(f.inFlight)

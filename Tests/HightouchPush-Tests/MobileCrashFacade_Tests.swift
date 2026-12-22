@@ -37,58 +37,36 @@ final class MobileCrashFacade_Tests: XCTestCase {
         return analytics
     }
 
-    func testUpgradeRetiresOnlyTheOriginalLegacyRowAtMostOnce() throws {
-        let collector = Collector()
-        let analytics = analytics(collector)
-        defer { analytics.storage.hardReset(doYouKnowHowToUseThis: true) }
-        try sweepCrashes { f, begin in
-            collector.events.removeAll()
-            let legacyID = UUID().uuidString
+    func testUpgradeRemainsGuestAcrossRestartsDespiteExistingAnalyticsIdentityAndToken() throws {
+        let legacyID = UUID().uuidString
+        try sweepFacadeCrashes(prepare: { f, analytics in
             try Data(legacyID.utf8).write(to: f.directory.appendingPathComponent("device-id"))
-            f.inputs.cached = "aaaa"
-            f.inputs.user = "A"
-            f.host.cleanup = { CepEventTracking.retireLegacy(analytics: analytics, environment: $0, legacy: $1) }
-            begin()
-            f.launch()
-            try f.recover()
-            // A credential without the first ownership record is a reinstall.
-            let orphan = f.interruptedAt == 1
-            XCTAssertEqual(f.record?.session?.userId, orphan ? nil : "A", f.trace)
+            UserDefaults.standard.set(Data([0xaa, 0xaa]), forKey: "com.hightouch.push.apnsToken")
+            analytics.identify(userId: "A")
+        }) { f, analytics, collector in
+            XCTAssertEqual(analytics.userId, "A", f.trace)
+            XCTAssertNil(HightouchPush.userId, f.trace)
+            XCTAssertNil(f.record?.session, f.trace)
             XCTAssertFalse(f.inFlight, f.trace)
-            f.inputs.cached = "bbbb"
-            f.engine.observe("bbbb", fromOS: true)
-            let interruptedObservation = f.inputs.crashed
+            HightouchPush.register(token: Data([0xbb, 0xbb]))
             try f.recover()
-            if interruptedObservation {
-                try f.settle([.state])
-                f.engine.observe("bbbb", fromOS: true)
-            }
-            let registration = try f.server.take(.register)
-            XCTAssertNotEqual(registration.credential.deviceId, legacyID, f.trace)
-            XCTAssertEqual(registration.fields["startPaused"] as? Bool, orphan ? nil : true, f.trace)
-            registration.reply(try f.server.apply(registration))
-            f.engine.queue.sync {}
-            // The marker commits before the asynchronous analytics handoff.
-            // Losing the process exactly there may drop cleanup, never repeat
-            // it. No local rename can guarantee exactly-once external delivery.
-            let durable = try XCTUnwrap(f.records.load(f.environment))
-            let lostHandoff = f.inputs.crashed && f.inputs.boundary.isMultiple(of: 2) &&
-                durable.legacy?.sent == true && durable.attempts.isEmpty
-            try f.recover()
-            try f.settle([.state, .intent, .link])
-            f.launch()
+            try f.confirmToken("bbbb", operation: .register)
+            let registration = try XCTUnwrap(f.server.history.first { $0.op == .register }, f.trace)
+            let id = registration.credential.deviceId
+            XCTAssertNotEqual(id, legacyID, f.trace)
+            XCTAssertNil(registration.fields["startLinkIntent"], f.trace)
+            XCTAssertEqual(registration.fields["token"] as? String, "bbbb", f.trace)
+
+            try f.restartFacade?(f)
             try f.recover()
             drainCallbacks()
-            let retired = collector.events.filter { $0.event == CepEventTracking.pushTokenEvents }
-            XCTAssertEqual(retired.count, orphan || lostHandoff ? 0 : 1, f.trace)
-            XCTAssertEqual(f.record?.legacy?.sent, orphan ? nil : true, f.trace)
-            XCTAssertEqual(f.server.devices[registration.credential.deviceId]?.user, orphan ? nil : "A", f.trace)
-            if let event = retired.first {
-                let row = try XCTUnwrap(event.properties?.dictionaryValue)
-                XCTAssertEqual(row["device_id"] as? String, legacyID, f.trace)
-                XCTAssertEqual(row["token"] as? String, "aaaa", f.trace)
-                XCTAssertEqual(row["provider_event_type"] as? String, "deleted", f.trace)
-            }
+            XCTAssertEqual(analytics.userId, "A", f.trace)
+            XCTAssertNil(HightouchPush.userId, f.trace)
+            XCTAssertEqual(HightouchPush.linkState, .guest, f.trace)
+            XCTAssertEqual(try f.records.load()?.guestVersion, 0, f.trace)
+            XCTAssertNil(f.server.devices[id]?.user, f.trace)
+            XCTAssertEqual(f.operations.filter { $0 != .state }, [.register], f.trace)
+            XCTAssertFalse(collector.events.contains { $0.event == CepEventTracking.pushTokenEvents }, f.trace)
         }
     }
 
@@ -121,7 +99,8 @@ final class MobileCrashFacade_Tests: XCTestCase {
         }
     }
 
-    func testFullFlowRedactsAnalyticsErrorsAndDiagnosticsAcrossRestarts() throws {
+    private func sweepFacadeCrashes(prepare: (RecoveryFixture, Analytics) throws -> Void = { _, _ in },
+                                    run: (RecoveryFixture, Analytics, Collector) throws -> Void) throws {
         let keys = ["apnsToken", "lastTokenUploadAt", "lastReportedOsNotificationPermission", "osNotificationPermission"]
             .map { "com.hightouch.push." + $0 }
         let defaults = UserDefaults.standard
@@ -143,6 +122,7 @@ final class MobileCrashFacade_Tests: XCTestCase {
             analytics.dataCollectionEnabled = true
             collector.events.removeAll()
             collector.output.removeAll()
+            try prepare(f, analytics)
             let config = HightouchPushConfig(appId: f.environment.appId, mobileRegion: .awsUsEast1)
             f.restartFacade = { fixture in
                 HightouchPush.testingRuntime = fixture.makeRuntime()
@@ -152,6 +132,12 @@ final class MobileCrashFacade_Tests: XCTestCase {
             begin()
             try f.restartFacade?(f)
             try f.recover()
+            try run(f, analytics, collector)
+        }
+    }
+
+    func testFullFlowRedactsAnalyticsErrorsAndDiagnosticsAcrossRestarts() throws {
+        try sweepFacadeCrashes { f, analytics, collector in
             let token = Data([0xde, 0xad, 0xbe, 0xef, 0xaa, 0xbb])
             let jwt = "private.payload.signature"
             HightouchPush.register(token: token)

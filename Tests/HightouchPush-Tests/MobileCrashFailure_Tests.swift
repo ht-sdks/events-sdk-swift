@@ -21,14 +21,14 @@ final class MobileCrashFailure_Tests: XCTestCase {
                         failures += 1
                         return .failure(code: code, status: 409, retryAfter: nil)
                     }
-                    if f.record?.blocked.values.first == code || op != .token { break }
+                    if f.record?.failures.values.compactMap(\.blocked).first == code || op != .token { break }
                     // A token conflict can require a fresh OS observation after
                     // launch; token_occupied requires one even without a crash.
                     f.engine.observe("bbbb", fromOS: true)
                     try f.recover()
                 }
-                XCTAssertEqual(f.record?.blocked.values.first, code, f.trace)
-                XCTAssertEqual(f.record?.conflicts.values.first, 3, f.trace)
+                XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, code, f.trace)
+                XCTAssertEqual(f.record?.failures.values.first?.conflicts, 3, f.trace)
                 // At most one failed reply may have been lost before its commit.
                 XCTAssertTrue((3...(f.interruptedAt == nil ? 3 : 4)).contains(failures), f.trace)
                 XCTAssertEqual(f.engine.view.deviceId, id, f.trace)
@@ -52,15 +52,21 @@ final class MobileCrashFailure_Tests: XCTestCase {
                         writes.append(call)
                         return .failure(code: "invalid_request", status: 400, retryAfter: nil)
                     }
-                    if f.record?.blocked.values.first == "invalid_request" { break }
+                    if f.record?.failures.values.compactMap(\.blocked).first == "invalid_request" { break }
                     f.engine.observe("bbbb", fromOS: true)
                     try f.recover()
                 }
-                XCTAssertEqual(f.record?.blocked.values.first, "invalid_request", f.trace)
+                XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, "invalid_request", f.trace)
                 XCTAssertNotNil(writes.first?.fields["metadata"], f.trace)
                 XCTAssertNil(writes.last?.fields["metadata"], f.trace)
-                XCTAssertNotEqual(writes.first?.key, writes.last?.key, f.trace)
-                XCTAssertEqual(Set(writes.compactMap(\.key)).count, 2, f.trace)
+                // A crash can lose one rejection. Even then a key must never
+                // cross the boundary between the two different payloads.
+                XCTAssertTrue((2...(f.interruptedAt == nil ? 2 : 3)).contains(writes.count), f.trace)
+                let withMetadata = Set(writes.filter { $0.fields["metadata"] != nil }.compactMap(\.key))
+                let withoutMetadata = Set(writes.filter { $0.fields["metadata"] == nil }.compactMap(\.key))
+                XCTAssertFalse(withMetadata.isEmpty, f.trace)
+                XCTAssertFalse(withoutMetadata.isEmpty, f.trace)
+                XCTAssertTrue(withMetadata.isDisjoint(with: withoutMetadata), f.trace)
                 f.engine.observe("cccc", fromOS: true)
                 try f.recover()
                 try f.confirmToken("cccc", operation: op)
@@ -69,24 +75,28 @@ final class MobileCrashFailure_Tests: XCTestCase {
         }
     }
 
-    func testRestoredContainerRequiresFreshCallbackAndNeverSeedsCachedUser() throws {
+    func testRestoredContainerRequiresFreshCallbackAndRegistersAsGuest() throws {
         try sweepCrashes { f, begin in
             f.inputs.cached = "aaaa"
-            f.inputs.user = "restored"
             begin()
             f.launch()
             try f.recover()
             f.engine.observe("aaaa", fromOS: false)
             try f.recover()
             XCTAssertFalse(f.inFlight, f.trace)
-            XCTAssertNil(f.record?.desired, f.trace)
+            XCTAssertNil(f.record?.session, f.trace)
             f.inputs.cached = "bbbb"
             f.engine.observe("bbbb", fromOS: true)
             try f.recover()
             try f.confirmToken("bbbb", operation: .register)
-            XCTAssertNotNil(f.record?.guestVersion, f.trace)
-            XCTAssertEqual(f.operations.filter { $0 == .register }.count, 1, f.trace)
-            XCTAssertEqual(f.server.devices.values.first?.token, "bbbb", f.trace)
+            XCTAssertEqual(f.record?.guestVersion, 0, f.trace)
+            XCTAssertEqual(f.operations.filter { $0 != .state }, [.register], f.trace)
+            let registration = try XCTUnwrap(f.server.history.first { $0.op == .register }, f.trace)
+            XCTAssertNil(registration.fields["startLinkIntent"], f.trace)
+            let device = try XCTUnwrap(f.server.devices[registration.credential.deviceId], f.trace)
+            XCTAssertEqual(device.token, "bbbb", f.trace)
+            XCTAssertNil(device.intent, f.trace)
+            XCTAssertNil(device.user, f.trace)
         }
     }
 

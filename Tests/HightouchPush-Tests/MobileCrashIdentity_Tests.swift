@@ -5,6 +5,51 @@ import XCTest
 final class MobileCrashIdentity_Tests: XCTestCase {
     private let jwt = "first.payload.signature"
 
+    func testSwitchFencesUncommittedIntentBeforeIssuingNextIntentAcrossRestarts() throws {
+        try sweepCrashes { f, begin in
+            let id = try f.register()
+            f.engine.identify("A", jwt: jwt)
+            let first = try f.server.take(.intent)
+            let key = try XCTUnwrap(first.key)
+            begin()
+            try f.command { f.engine.identify("B") }
+            var probed = false
+            var cancelled = false
+            try f.settle([.state, .logout, .intent, .link]) { call in
+                switch call.op {
+                case .state:
+                    if !probed {
+                        XCTAssertEqual(call.fields["requestId"] as? String, key, f.trace)
+                        probed = true
+                    }
+                case .logout:
+                    XCTAssertTrue(probed, f.trace)
+                    XCTAssertEqual(try call.wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent"), key, f.trace)
+                    let response = try f.server.apply(call)
+                    cancelled = true
+                    return response
+                case .intent:
+                    XCTAssertTrue(cancelled, f.trace)
+                    guard case .failure("stale_link", 409, _) = try f.server.apply(first) else {
+                        XCTFail("A could still claim the guest before B's intent: \(f.trace)")
+                        return nil
+                    }
+                case .link:
+                    XCTAssertEqual(call.fields["userId"] as? String, "B", f.trace)
+                    XCTAssertNil(call.jwt, f.trace)
+                default: break
+                }
+                return nil
+            }
+            first.reply(.ambiguous)
+            XCTAssertEqual(f.record?.session?.userId, "B", f.trace)
+            XCTAssertEqual(f.server.devices[id]?.user, "B", f.trace)
+            XCTAssertEqual(f.record?.confirmed?.key, f.server.devices[id]?.link, f.trace)
+            XCTAssertNil(f.record?.inFlight, f.trace)
+            XCTAssertEqual(f.record?.unlinking, false, f.trace)
+        }
+    }
+
     func testParkedLinkAllowsHeartbeatUnsubscribeAndSafetyOrSwitch() throws {
         for next in [MobileOperation.logout, .wipe, .intent] {
             try sweepCrashes { f, begin in
@@ -162,7 +207,7 @@ final class MobileCrashIdentity_Tests: XCTestCase {
             try f.settle([.state])
             XCTAssertEqual(f.record?.acknowledged?.version, 2, f.trace)
             try f.command { f.engine.identify("A") }
-            // If interrupted before handoff the journal is probed first.
+            // A persisted in-flight marker requires a probe even if handoff was interrupted.
             var intent = try f.server.take()
             if intent.op == .state {
                 try f.deliver(intent, f.server.apply(intent))
@@ -175,21 +220,25 @@ final class MobileCrashIdentity_Tests: XCTestCase {
             try f.recover()
             XCTAssertNil(f.engine.view.deviceId, f.trace)
             XCTAssertNil(try f.credentials.read(next.key), f.trace)
-            XCTAssertEqual(try f.records.index().active, f.environment, f.trace)
+            let retiring = try XCTUnwrap(f.records.load(), f.trace)
+            XCTAssertEqual(retiring.environment, f.environment, f.trace)
+            XCTAssertTrue(retiring.wipe, f.trace)
             try f.settle([.wipe, .state])
             intent.reply(late)
-            XCTAssertNil(f.record?.desired, f.trace)
+            XCTAssertNil(f.record?.session, f.trace)
             XCTAssertNil(f.record?.intent, f.trace)
             XCTAssertTrue(f.server.history.allSatisfy { $0.environment == f.environment }, f.trace)
             XCTAssertNil(f.server.devices[id], f.trace)
-            XCTAssertNil(try f.records.load(f.environment), f.trace)
             XCTAssertNil(try f.credentials.read(f.environment.key), f.trace)
-            XCTAssertEqual(try f.records.index().active, next, f.trace)
-            XCTAssertNotEqual(f.engine.view.deviceId, id, f.trace)
+            let active = try XCTUnwrap(f.records.load(), f.trace)
+            XCTAssertEqual(active.environment, next, f.trace)
+            XCTAssertFalse(active.wipe, f.trace)
+            XCTAssertEqual(f.engine.view.deviceId, active.deviceId, f.trace)
+            XCTAssertNotEqual(active.deviceId, id, f.trace)
         }
     }
 
-    func testUnverifiedLinkReverifiesOnceOnlyOnExplicitJWT() throws {
+    func testUnverifiedLinkRemainsUnverifiedWhenReusedAcrossRestarts() throws {
         try sweepCrashes { f, begin in
             let id = try f.register(linked: true)
             let first = try XCTUnwrap(f.record?.confirmed)
@@ -200,21 +249,10 @@ final class MobileCrashIdentity_Tests: XCTestCase {
             XCTAssertFalse(f.inFlight, f.trace)
             XCTAssertEqual(f.record?.confirmed?.key, first.key, f.trace)
             try f.command { f.engine.identify("A", jwt: jwt) }
-            try f.settle([.state, .intent, .link]) { call in
-                // Enforcement began after the first link. A launch loses
-                // in-memory JWTs, so an interrupted sign-in may park.
-                guard call.op == .link && call.jwt == nil else { return nil }
-                return .failure(code: "jwt_missing", status: 401, retryAfter: nil)
-            }
-            if f.record?.authBlock == .missing {
-                f.engine.setJWT(jwt, userId: "A")
-                try f.settle([.link])
-            }
-            f.engine.identify("A", jwt: jwt)
-            try f.recover()
-            XCTAssertEqual(f.record?.confirmed?.verified, true, f.trace)
+            XCTAssertFalse(f.inFlight, f.trace)
+            XCTAssertEqual(f.record?.confirmed?.verified, false, f.trace)
             XCTAssertEqual(f.record?.confirmed?.key, f.server.devices[id]?.link, f.trace)
-            XCTAssertEqual(f.server.history.filter { $0.jwt == jwt }.count, 1, f.trace)
+            XCTAssertEqual(f.server.history.filter { $0.op == .link }.count, 1, f.trace)
         }
     }
 }

@@ -59,8 +59,8 @@ extension MobileSyncEngine {
             guard let current = record.guestVersion else { return "not_guest" }
             if let expectedLinkVersion, current != expectedLinkVersion { return "not_guest" }
         } else {
-            if record.wipe != nil { return HightouchPushUnavailableReason.deletionPending.rawValue }
-            if record.logout != nil { return "unlinking" }
+            if record.wipe { return HightouchPushUnavailableReason.deletionPending.rawValue }
+            if record.unlinking { return "unlinking" }
             if record.retired { return "registration_required" }
         }
         return nil
@@ -96,7 +96,7 @@ extension MobileSyncEngine {
 
     private func enqueue(_ work: ConsentWork) {
         guard record?.generation == work.context.generation, record?.session?.id == work.context.sessionId,
-              record?.wipe == nil, record?.logout == nil else { return }
+              record?.wipe == false, record?.unlinking == false else { return }
         pendingConsent.append(work)
         queue.async { self.drive() }
     }
@@ -112,7 +112,7 @@ extension MobileSyncEngine {
         // installation probe is still owed. Do not let a guest PUT use
         // its separate safety pool to jump that probe on the same device.
         if work.request.operation == .guestWrite, let record, host.gate().collection || record.stateProbe == .unsubscribe,
-           record.stateProbe != nil || record.attempts.values.contains(where: { $0.phase != .ready }) {
+           record.stateProbe != nil || record.inFlight != nil {
             work.complete(.failure(code: "evidence_pending", status: 0, retryAfter: nil))
             queue.async { self.drive() }
             return
@@ -123,7 +123,7 @@ extension MobileSyncEngine {
             return
         }
         flightConsent = work.complete
-        transmit(work.request, jwt: work.token, action: nil) { [weak self] response in
+        transmit(work.request, jwt: work.token) { [weak self] response in
             guard let self else { return }
             self.receiveConsent(response, work: work)
             self.drive()
@@ -146,7 +146,7 @@ extension MobileSyncEngine {
                 persist()
             }
             if status == 429 || status == 503 {
-                backoff(work.request.operation, after: after, pool: work.pool)
+                backoff(work.request.operation, after: after, pool: code == "verification_unavailable" ? .verification : work.pool)
                 persist()
             } else if let user = work.user, let error = HightouchPushJWTError(rawValue: code) {
                 work.cache.reject(work.token, userId: user, sessionId: work.authSession, error: error)

@@ -1,5 +1,5 @@
 import XCTest
-@testable import Hightouch
+@_spi(HightouchInternal) @testable import Hightouch
 @_spi(HightouchInternal) @testable import HightouchPush
 #if os(iOS) || targetEnvironment(macCatalyst)
 import UIKit
@@ -62,38 +62,92 @@ final class MobileFacade_Tests: XCTestCase {
         return call
     }
 
-    func testUpgradeSeedsOnceAndCleansOnlyTheOriginalLegacyRow() throws {
+    func testUpgradeStartsAsGuestWithoutRetiringTheLegacyRow() throws {
         let legacy = UUID().uuidString
         try Data(legacy.utf8).write(to: directory.appendingPathComponent("device-id"))
         UserDefaults.standard.set(Data([0xde, 0xad]), forKey: tokenKey)
         analytics.identify(userId: "A")
         HightouchPush.initialize(analytics: analytics, config: config)
         XCTAssertNil(analytics.find(pluginType: DeviceToken.self)?.token)
-        XCTAssertEqual(HightouchPush.userId, "A")
-        XCTAssertNotEqual(HightouchPush.deviceId, legacy)
-        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+        XCTAssertEqual(analytics.userId, "A")
+        XCTAssertNil(HightouchPush.userId)
+        XCTAssertFalse(server.hasPending)
         HightouchPush.register(token: Data([0xbe, 0xef]))
         let registration = try answer(.register)
-        XCTAssertEqual(registration.fields["startPaused"] as? Bool, true)
-        try answer(.intent)
-        try answer(.link)
-        HightouchPush.initialize(analytics: analytics, config: config)
-        HightouchPush.logout()
-        try answer(.logout)
-        HightouchPush.wipeData()
-        try answer(.wipe)
-        let drained = expectation(description: "cleanup delivered")
-        DispatchQueue.main.async { drained.fulfill() }
-        wait(for: [drained], timeout: 3)
-        XCTAssertEqual(collector.tokenEvents.count, 1)
-        let properties = try XCTUnwrap(collector.tokenEvents.first?.properties?.dictionaryValue)
-        XCTAssertEqual(properties["device_id"] as? String, legacy)
-        XCTAssertEqual(properties["token"] as? String, "dead")
-        XCTAssertEqual(properties["provider_event_type"] as? String, "deleted")
-        XCTAssertNil(collector.tokenEvents.first?.context?.dictionaryValue?[keyPath: "device.token"])
-        analytics.identify(userId: "restored")
+        XCTAssertNotEqual(registration.credential.deviceId, legacy)
+        XCTAssertEqual(registration.fields["token"] as? String, "beef")
+        XCTAssertNil(registration.fields["startLinkIntent"])
+        XCTAssertEqual(HightouchPush.linkState, .guest)
         HightouchPush.initialize(analytics: analytics, config: config)
         XCTAssertNil(HightouchPush.userId)
+        XCTAssertFalse(server.hasPending)
+        HightouchPush.wipeData()
+        try answer(.wipe)
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 3)
+        XCTAssertTrue(collector.tokenEvents.isEmpty)
+    }
+
+    func testPushResumeFiresOnlyAfterAnalyticsTransitionsToEnabled() {
+        var states = [Bool]()
+        analytics.onPushResume = { [weak self] in
+            if let self { states.append(self.analytics.enabled) }
+        }
+        analytics.enabled = true
+        analytics.enabled = false
+        analytics.enabled = false
+        XCTAssertTrue(states.isEmpty)
+        analytics.enabled = true
+        analytics.enabled = true
+        XCTAssertEqual(states, [true])
+    }
+
+    func testRebindingMovesResumeCallbackToNewAnalyticsInstance() {
+        let other = Analytics(configuration: Configuration(writeKey: mobileID()).autoAddSegmentDestination(false))
+        defer { other.storage.hardReset(doYouKnowHowToUseThis: true) }
+        waitUntilStarted(analytics: other)
+        HightouchPush.initialize(analytics: analytics, config: config)
+        XCTAssertNotNil(analytics.onPushResume)
+        XCTAssertNil(other.onPushResume)
+        HightouchPush.initialize(analytics: other, config: config)
+        XCTAssertNil(analytics.onPushResume)
+        XCTAssertNotNil(other.onPushResume)
+    }
+
+    private func resumeRemovalWithCollectionOff(wipe: Bool) throws {
+        HightouchPush.initialize(analytics: analytics, config: config)
+        HightouchPush.identify(userId: "A")
+        HightouchPush.setJWT("test.payload.signature", forUserId: "A")
+        HightouchPush.register(token: Data([0xab, 0xcd]))
+        try answer(.register)
+        try answer(.link)
+        XCTAssertEqual(HightouchPush.linkState, .linked(userId: "A", verified: true))
+
+        analytics.enabled = false
+        if wipe {
+            HightouchPush.wipeData()
+            XCTAssertEqual(HightouchPush.dataDeletionStatus, .pending)
+        } else {
+            HightouchPush.setDataCollectionEnabled(false)
+            HightouchPush.logout()
+            XCTAssertEqual(HightouchPush.linkState, .unlinking)
+        }
+        XCTAssertFalse(server.hasPending)
+        analytics.enabled = true
+        try answer(wipe ? .wipe : .logout)
+        XCTAssertFalse(HightouchPush.isDataCollectionEnabled)
+        XCTAssertFalse(server.hasPending)
+    }
+
+    func testEnablingAnalyticsResumesLogoutWithCollectionOff() throws {
+        try resumeRemovalWithCollectionOff(wipe: false)
+        XCTAssertEqual(HightouchPush.linkState, .guest)
+    }
+
+    func testEnablingAnalyticsResumesWipeWithCollectionOff() throws {
+        try resumeRemovalWithCollectionOff(wipe: true)
+        XCTAssertEqual(HightouchPush.dataDeletionStatus, .confirmed)
     }
 
     func testNoTokenEventsAndNoSecretsOnAnalyticsOrDiagnostics() throws {
@@ -215,7 +269,6 @@ final class MobileFacade_Tests: XCTestCase {
         HightouchPush.identify(userId: "A")
         HightouchPush.register(token: Data([0xab, 0xcd]))
         try answer(.register)
-        try answer(.intent)
         try answer(.link)
 
         var runtime = engine.runtime
@@ -270,7 +323,7 @@ final class MobileFacade_Tests: XCTestCase {
         XCTAssertEqual(update.fields["token"] as? String, "abcd")
         XCTAssertEqual((update.fields["metadata"] as? [String: String])?["osNotificationPermission"], "authorized")
         HightouchPush.refreshNotificationPermission()
-        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+        XCTAssertFalse(server.hasPending)
         XCTAssertTrue(collector.tokenEvents.isEmpty)
     }
 }
@@ -312,9 +365,12 @@ extension MobileFacade_Tests {
         let updated = await HightouchPush.identify(userId: "A", traits: traits, jwt: "first.b.c")
         XCTAssertEqual(updated, .registrationRequired)
         HightouchPush.register(token: Data([0xab, 0xcd]))
-        try answer(.register)
-        try answer(.intent)
-        XCTAssertEqual(try answer(.link).jwt, "first.b.c")
+        let registration = try answer(.register)
+        XCTAssertEqual(registration.fields["startLinkIntent"] as? Bool, true)
+        let firstLink = try answer(.link)
+        XCTAssertEqual(firstLink.fields["intentRequestId"] as? String, registration.key)
+        XCTAssertEqual(firstLink.fields["expectedLinkVersion"] as? Int, 0)
+        XCTAssertEqual(firstLink.jwt, "first.b.c")
 
         let anonymousID = analytics.anonymousId
         async let switched = HightouchPush.identify(userId: "B", traits: Traits(plan: "pro"), jwt: "next.b.c")
@@ -329,6 +385,22 @@ extension MobileFacade_Tests {
         let events = collector.events.compactMap { $0 as? IdentifyEvent }
         XCTAssertEqual(events.compactMap(\.userId), ["A", "A", "B"])
         XCTAssertEqual(events.compactMap { $0.traits?.dictionaryValue?["plan"] as? String }, ["basic", "pro"])
+    }
+
+    @MainActor
+    func testAsyncIdentifyWithNewJWTReusesExistingVerifiedLink() async throws {
+        HightouchPush.initialize(analytics: analytics, config: config)
+        let pending = await HightouchPush.identify(userId: "A", jwt: "first.b.c")
+        XCTAssertEqual(pending, .registrationRequired)
+        HightouchPush.register(token: Data([0xab, 0xcd]))
+        try answer(.register)
+        XCTAssertEqual(try answer(.link).jwt, "first.b.c")
+        XCTAssertEqual(HightouchPush.linkState, .linked(userId: "A", verified: true))
+
+        let result = await HightouchPush.identify(userId: "A", jwt: "replacement.b.c")
+        XCTAssertEqual(result, .reusedLink)
+        XCTAssertEqual(HightouchPush.linkState, .linked(userId: "A", verified: true))
+        XCTAssertFalse(server.hasPending)
     }
 
     func testMobileIdentifyRechecksLockedStorageBeforeChangingAnalytics() async {
@@ -361,7 +433,6 @@ extension MobileFacade_Tests {
         XCTAssertEqual(full.jwt, "a.b.c")
         full.reply(preference(topic, version: "read"))
         guard case .loaded(let displayed) = await read else { return XCTFail("Expected a profile preference") }
-        XCTAssertNil(displayed.guestPaused)
         XCTAssertEqual(displayed.status, .unsubscribed)
 
         async let prepare = HightouchPush.prepareSubscriptionUpdate(pkid: "A", topicId: topic, jwt: "d.e.f")
@@ -394,9 +465,9 @@ extension MobileFacade_Tests {
         XCTAssertNil(initial.jwt)
         XCTAssertEqual(initial.fields["deviceId"] as? String, HightouchPush.deviceId)
         XCTAssertEqual(initial.fields["topicId"] as? String, topic)
-        initial.reply(preference(topic, version: "displayed", guestPaused: true))
+        initial.reply(preference(topic, version: "displayed"))
         guard case .loaded(let displayed) = await read else { return XCTFail("Expected a guest preference") }
-        XCTAssertEqual(displayed.guestPaused, true)
+        XCTAssertEqual(displayed.status, .unsubscribed)
 
         async let update = HightouchPush.updateGuestSubscription(topicId: topic, status: .subscribed,
                                                                 version: displayed.version)
@@ -405,15 +476,14 @@ extension MobileFacade_Tests {
         XCTAssertEqual(write.fields["expectedLinkVersion"] as? Int, 0)
         XCTAssertEqual(write.fields["expectedConsentVersion"] as? String, "displayed")
         XCTAssertEqual(write.fields["consentStatus"] as? String, "subscribed")
-        write.reply(preference(topic, version: "saved", guestPaused: false, applied: true))
+        write.reply(preference(topic, version: "saved", applied: true))
         guard case .saved(let saved) = await update else { return XCTFail("Expected a saved guest preference") }
-        XCTAssertEqual(saved.guestPaused, false)
+        XCTAssertEqual(saved.status, .subscribed)
     }
 
-    private func preference(_ topic: String, version: String, guestPaused: Bool? = nil, applied: Bool = false) -> MobileResponse {
-        var data: [String: Any] = ["topicId": topic, "consentVersion": version, "source": "explicit",
+    private func preference(_ topic: String, version: String, applied: Bool = false) -> MobileResponse {
+        let data: [String: Any] = ["topicId": topic, "consentVersion": version, "source": "explicit",
                                    "consentStatus": applied ? "subscribed" : "unsubscribed"]
-        data["guestPaused"] = guestPaused
         return .success(.init(outcome: applied ? "applied" : "unchanged", warning: nil,
                               snapshot: nil, receipt: nil, data: data))
     }

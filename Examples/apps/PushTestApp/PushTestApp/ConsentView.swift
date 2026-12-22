@@ -50,7 +50,7 @@ struct ConsentView: View {
                 Button("Subscribe") { perform(.write(.subscribed)) }
                 Button("Unsubscribe") { perform(.write(.unsubscribed)) }
             } footer: {
-                Text(version == nil ? "Read or prepare a version before saving." : "This change will use the version shown or prepared above.")
+                Text(version == nil ? "Read or prepare before saving." : "This change will use the version from that response.")
             }
             .disabled(request != nil || version == nil)
         }
@@ -123,8 +123,7 @@ struct ConsentView: View {
         case .loaded(let preference), .saved(let preference):
             version = preference.version
             let label = if case .saved = result { "Saved" } else { "Loaded" }
-            let pause = preference.guestPaused.map { "\nGuest paused: \($0)" } ?? ""
-            message = "\(label): \(preference.status.rawValue) (\(preference.source.rawValue))\(pause)"
+            message = "\(label): \(preference.status.rawValue) (\(preference.source.rawValue))"
         case .prepared(let prepared):
             version = prepared
             message = "Version prepared. Current preference not requested."

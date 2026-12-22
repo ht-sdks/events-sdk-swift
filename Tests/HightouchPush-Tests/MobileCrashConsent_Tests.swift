@@ -40,12 +40,24 @@ final class MobileCrashConsent_Tests: XCTestCase {
             guard case .saved = result else { return XCTFail(f.trace) }
             f.engine.trigger()
             try f.recover()
-            local(f, choice(topic, .subscribed, stale.version), .needsVersion(.invalidated))
+            let outdated = choice(topic, .subscribed, stale.version)
+            let restarted = f.interruptedAt != nil
+            if restarted {
+                local(f, outdated, .needsVersion(.invalidated))
+            } else {
+                // Independently read versions share the server's precondition,
+                // not the local single-use flag of the winning write.
+                f.engine.submit(outdated) { result = $0 }
+                let rejected = try f.answer(.profileWrite)
+                XCTAssertEqual(rejected.fields["expectedConsentVersion"] as? String, stale.version.value, f.trace)
+                XCTAssertEqual(result, .staleConsent, f.trace)
+                local(f, outdated, .needsVersion(.alreadyUsed))
+            }
             f.launch()
             try f.recover()
             XCTAssertFalse(f.inFlight, f.trace)
             XCTAssertEqual(try read(f, topic).status, .unsubscribed, f.trace)
-            XCTAssertEqual(f.operations.filter { $0 == .profileWrite }.count, 1, f.trace)
+            XCTAssertEqual(f.operations.filter { $0 == .profileWrite }.count, restarted ? 1 : 2, f.trace)
         }
     }
 
@@ -82,26 +94,29 @@ final class MobileCrashConsent_Tests: XCTestCase {
 
     func testUnsubscribeProbeSurvivesCrashWithCollectionOff() throws {
         try sweepCrashes { f, begin in
-            try f.register()
+            let id = try f.register()
             let topic = mobileID()
             var version: HightouchPushConsentVersion?
             f.engine.submit(.init(operation: .guestRead, pkid: nil, topicId: topic, status: nil,
                                   version: nil, jwt: nil)) { if case .loaded(let value) = $0 { version = value.version } }
-            try f.answer(.guestRead, with: .success(.init(outcome: "unchanged", warning: nil, snapshot: nil,
-                                                         receipt: nil, data: ["topicId": topic, "consentStatus": "subscribed",
-                                                         "source": "default", "guestPaused": false, "consentVersion": "v1"])))
+            try f.answer(.guestRead)
+            f.server.devices[id]?.linkVersion += 2
+            f.server.devices[id]?.sequence += 2
             f.inputs.collection = false
             begin()
             f.engine.submit(.init(operation: .guestWrite, pkid: nil, topicId: topic, status: .unsubscribed,
-                                  version: version, jwt: nil)) { _ in }
+                                  version: try XCTUnwrap(version), jwt: nil)) { _ in }
             let write = try f.server.take(.guestWrite)
-            try f.deliver(write, .failure(code: "stale_link", status: 409, retryAfter: nil))
+            try f.deliver(write, f.server.apply(write))
             try f.settle([.state])
             XCTAssertNil(f.record?.stateProbe, f.trace)
             XCTAssertEqual(f.operations.filter { $0 == .guestWrite }.count, 1, f.trace)
             // A crash before saving the probe obligation loses the entire
             // in-memory call; once committed, the probe must run even gated.
-            if f.interruptedAt != 1 { XCTAssertTrue(f.operations.contains(.state), f.trace) }
+            if f.interruptedAt != 1 {
+                XCTAssertTrue(f.operations.contains(.state), f.trace)
+                XCTAssertEqual(f.record?.guestVersion, 2, f.trace)
+            }
         }
     }
 
@@ -112,24 +127,28 @@ final class MobileCrashConsent_Tests: XCTestCase {
                 f.inputs.collection = disabled
                 f.launch()
                 begin()
-                f.inputs.user = "A"
                 try f.command { f.engine.identify("A") }
                 try f.command { f.engine.observe("aaaa", fromOS: true) }
                 XCTAssertFalse(f.inFlight, f.trace)
-                XCTAssertEqual(f.record?.desired?.userId, "A", f.trace)
+                XCTAssertEqual(f.record?.session?.userId, "A", f.trace)
                 f.inputs.enabled = true
                 f.inputs.collection = true
                 f.engine.trigger()
                 try f.recover()
-                try f.settle([.state, .register, .intent, .link])
+                try f.settle([.state, .register, .link])
                 if f.record?.state == .unconfirmed {
                     XCTAssertNotNil(f.interruptedAt, f.trace)
                     f.engine.observe("aaaa", fromOS: true)
-                    try f.settle([.register, .intent, .link])
+                    try f.settle([.register, .link])
                 }
-                XCTAssertEqual(f.server.history.first { $0.op == .register }?.fields["startPaused"] as? Bool, true, f.trace)
-                XCTAssertEqual(f.server.devices.values.first?.user, "A", f.trace)
-                XCTAssertNotNil(f.record?.confirmed, f.trace)
+                let registration = try XCTUnwrap(f.server.history.first { $0.op == .register }, f.trace)
+                XCTAssertEqual(registration.fields["startLinkIntent"] as? Bool, true, f.trace)
+                let link = try XCTUnwrap(f.server.history.first { $0.op == .link }, f.trace)
+                XCTAssertEqual(link.fields["intentRequestId"] as? String, registration.key, f.trace)
+                XCTAssertEqual(link.fields["expectedLinkVersion"] as? Int, 0, f.trace)
+                XCTAssertEqual(f.server.devices[registration.credential.deviceId]?.user, "A", f.trace)
+                XCTAssertEqual(f.record?.confirmed?.key, link.key, f.trace)
+                XCTAssertEqual(f.operations.filter { $0 != .state }, [.register, .link], f.trace)
             }
         }
     }

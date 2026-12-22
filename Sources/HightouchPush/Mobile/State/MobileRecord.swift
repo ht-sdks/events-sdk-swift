@@ -1,56 +1,26 @@
 import Foundation
 
 struct MobileSession: Codable {
-    enum Origin: String, Codable { case migratedFromLegacy, identify }
     var id = mobileID()
     let userId: String
-    var origin: Origin = .identify
-
     func matches(_ user: String) -> Bool { userId.utf8.elementsEqual(user.utf8) }
 }
 
-struct MobileAttempt: Codable {
-    enum Phase: String, Codable { case uncertain, ready, conflict }
-    let request: MobileRequest
-    let generation: String
+/// Evidence of one possible mutation, never a queue of requests. The session
+/// ID identifies a sign-in, not a user: logout then A is a different A.
+struct InFlight: Codable {
+    let operation: MobileOperation
+    let key: String
     let sessionId: String?
-    let fingerprint: String
-    let created: Date
-    var lastSent: Date
-    var phase: Phase = .uncertain
-    var replayed = false
-    var rejected: HightouchPushJWTError?
-    var token: String?
+    let at: Date
+    var tokenHash: String?
     var metadataHash: String?
-    var expectedVersion: Int?
-    var expectedTokenResult: Int?
     var cancel: String?
-    var conflict: String?
-    var operation: MobileOperation { request.operation }
-    var key: String { request.key! } // Only keyed lifecycle writes are journaled.
 }
 
-/// Single transaction boundary for desired state, evidence, and safety obligations.
-/// A credential or JWT must never become a member of this value.
 struct MobileRecord: Codable {
     enum State: String, Codable { case unconfirmed, confirmed, revoked, invalidated }
-    enum StateProbe: String, Codable { case ordinary, unsubscribe }
-    struct Legacy: Codable {
-        let deviceId: String
-        var token: String?
-        var sent = false
-        var appId: String?
-    }
-    struct Intent: Codable {
-        let sessionId: String
-        let key: String
-        let version: Int
-    }
-    struct Link: Codable {
-        let sessionId: String
-        let key: String
-        let verified: Bool
-    }
+    enum StateProbe: String, Codable { case ordinary, unsubscribe, recovery, collision, conflict }
     struct Token: Codable {
         let value: String
         var launch: String?
@@ -63,131 +33,115 @@ struct MobileRecord: Codable {
         let version: Int
         let time: Date
     }
-    struct Logout: Codable {
-        var cancel = [String: Int]()
-        var probe = false
+    struct Owned: Codable {
+        let sessionId: String
+        let key: String
+        var verified = false
     }
-    struct Wipe: Codable {
-        var recheckAfter: Date?
-        var queued: MobileSession?
-        var decommission = false
-    }
+
     let environment: MobileEnvironment
     let deviceId: String
     let generation: String
     var state = State.unconfirmed
-    var revision = 0
     var session: MobileSession?
     var observed: Token?
-    var acknowledged: Acknowledgement?
-    var snapshot: MobileSnapshot?
-    var link: Link?
-    var intent: Intent?
-    // A probe can find no receipt before a late intent commits. If a switch
-    // replaces that attempt, retain its cancellation key until the version moves.
-    var outstandingIntents = [String: Int]()
-    var logout: Logout?
-    var wipe: Wipe?
     var deletion = HightouchPushDataDeletionStatus.notRequested
-    var legacy: Legacy?
-    var attempts = [MobileOperation: MobileAttempt]()
+    var wipe = false
+    var registrationSent: Date?
+    var snapshot: MobileSnapshot?
+    var acknowledged: Acknowledgement?
+    var intent: Owned?
+    var link: Owned?
+    var inFlight: InFlight?
+    var stateProbe: StateProbe?
     var authBlock: HightouchPushJWTError?
     var floors = [MobilePool: Date]()
-    var conflicts = [String: Int]()
-    var blocked = [String: String]()
-    var omitMetadata = Set<String>()
+    // Retain at most the current input per operation, not a history of sessions or tokens.
+    struct Failure: Codable {
+        let input: String
+        var conflicts = 0
+        var blocked: String?
+    }
+    var failures = [MobileOperation: Failure]()
+    var omitMetadata: String?
     var collision = false
-    var stateProbe: StateProbe?
-    var lastRegistrationSend: Date?
 
     var retired: Bool { state == .revoked || state == .invalidated }
-    var desired: MobileSession? { wipe?.queued ?? session }
-    var confirmed: Link? { link?.sessionId == session?.id ? link : nil }
+    var confirmed: Owned? { link?.sessionId == session?.id ? link : nil }
+    var unlinking: Bool {
+        guard session == nil, !wipe, !retired else { return false }
+        if let snapshot, snapshot.linkState != "guest" { return true }
+        switch inFlight?.operation {
+        case .register: return inFlight?.sessionId != nil
+        case .intent, .link, .logout: return true
+        default: return stateProbe == .recovery
+        }
+    }
     var guestVersion: Int? {
-        guard state == .confirmed, snapshot?.linkState == "guest", desired == nil,
-              logout == nil, wipe == nil, intent == nil, attempts[.intent] == nil,
-              outstandingIntents.isEmpty else { return nil }
+        guard !wipe, !unlinking, session == nil, snapshot?.linkState == "guest" else { return nil }
         return snapshot?.linkVersion
     }
-
     var linkState: HightouchPushLinkState {
-        if wipe != nil { return .unavailable(.deletionPending) }
-        if logout != nil { return .unlinking }
-        guard state == .confirmed else { return .registrationRequired }
-        if let session {
-            if let link = confirmed { return .linked(userId: session.userId, verified: link.verified) }
-            return .pending(userId: session.userId, error: authBlock)
-        }
-        return guestVersion == nil ? .unlinking : .guest
+        if wipe { return .unavailable(.deletionPending) }
+        if unlinking { return .unlinking }
+        guard let session else { return guestVersion == nil ? .registrationRequired : .guest }
+        if let link = confirmed { return .linked(userId: session.userId, verified: link.verified) }
+        return snapshot == nil ? .registrationRequired : .pending(userId: session.userId, error: authBlock)
     }
 
     func inboxFence(userId: String, token: String) -> String? {
-        guard !retired, let session, session.matches(userId), let link = confirmed,
-              logout == nil, wipe == nil, let ack = acknowledged,
-              ack.hash == mobileHash(Data(token.utf8)), observed?.hash == ack.hash else { return nil }
-        return [generation, session.id, link.key, ack.hash].joined(separator: ":")
+        guard !wipe, session?.matches(userId) == true, let link = confirmed,
+              let ack = acknowledged, observed?.value == token, observed?.hash == ack.hash else { return nil }
+        return link.key
     }
 
-    func tombstone(_ status: HightouchPushDataDeletionStatus) -> Self {
-        var dead = Self(environment: environment, deviceId: deviceId, generation: generation)
-        dead.state = .revoked
-        dead.session = wipe?.queued
-        dead.deletion = status
-        dead.floors = floors
-        dead.legacy = legacy
-        return dead
+    mutating func setSession(_ user: MobileSession?) {
+        session = user
+        authBlock = nil
+        link = nil
+        intent = nil
+        // A DELETE at a known non-guest version fences even an outstanding
+        // link. A guest hold or first registration, however, needs evidence.
+        if user == nil, snapshot != nil, snapshot?.linkState != "guest",
+           inFlight?.operation != .wipe { inFlight = nil }
     }
 
-    mutating func beginLogout() {
-        revision += 1
-        defer {
-            session = nil
-            wipe?.queued = nil
-            authBlock = nil
-            link = nil
-            intent = nil
+    mutating func beginWipe() {
+        setSession(nil)
+        if !wipe {
+            inFlight = nil
+            stateProbe = nil
+            wipe = true
         }
-        guard wipe == nil, !retired else { return }
-        guard session != nil || logout != nil || intent != nil || attempts[.intent] != nil || !outstandingIntents.isEmpty ||
-                (snapshot != nil && snapshot?.linkState != "guest") else { return }
-        var barrier = logout ?? Logout()
-        barrier.cancel.merge(outstandingIntents) { _, version in version }
-        outstandingIntents.removeAll()
-        if let intent { barrier.cancel[intent.key] = intent.version - 1 }
-        if let pending = attempts[.intent] { barrier.cancel[pending.key] = pending.expectedVersion }
-        if attempts.values.contains(where: { $0.phase != .ready }) { barrier.probe = true }
-        attempts[.intent] = nil
-        attempts[.link] = nil
-        logout = barrier
-    }
-
-    mutating func beginWipe(decommission: Bool) {
-        if var pending = legacy, !pending.sent, pending.token == nil, observed?.hash == acknowledged?.hash {
-            pending.token = observed?.value
-            legacy = pending
-        }
-        beginLogout()
-        logout = nil
-        if wipe == nil {
-            wipe = Wipe(recheckAfter: state == .unconfirmed ? lastRegistrationSend?.addingTimeInterval(600) : nil)
-            attempts.removeAll()
-        }
-        if decommission { wipe?.decommission = true }
+        deletion = .pending
         observed = nil
         acknowledged = nil
-        deletion = .pending
     }
 
-    mutating func applySnapshot(_ next: MobileSnapshot) {
-        guard next.deviceId == deviceId, next.stateSeq > (snapshot?.stateSeq ?? 0) else { return }
-        snapshot = next
-        outstandingIntents = outstandingIntents.filter { $0.value >= next.linkVersion }
-        if next.linkState != "linked" || next.linkRequestId != link?.key { link = nil }
-        if next.linkState != "link_pending" || next.intentRequestId != intent?.key { intent = nil }
-        if next.tokenVersion != acknowledged?.version { acknowledged = nil }
-        if var barrier = logout {
-            barrier.cancel = barrier.cancel.filter { $0.value >= next.linkVersion || $0.key == next.intentRequestId }
-            logout = barrier
+    /// Equal-sequence reads still prove ownership, including after a crash.
+    mutating func accept(_ next: MobileSnapshot, receipt: String?, now: Date) {
+        guard next.deviceId == deviceId else { return }
+        if next.stateSeq > (snapshot?.stateSeq ?? 0) {
+            snapshot = next
+            if next.linkState != "linked" || link?.key != next.linkRequestId { link = nil }
+            if next.linkState != "link_pending" || intent?.key != next.intentRequestId { intent = nil }
+            if acknowledged?.version != next.tokenVersion { acknowledged = nil }
+        }
+        state = .confirmed
+        guard let write = inFlight, let server = snapshot else { return }
+        if let token = observed, token.hash == write.tokenHash,
+           (write.operation == .register && server.tokenVersion == 1 || write.operation == .token && receipt == write.key) {
+            acknowledged = .init(hash: token.hash, suffix: String(token.value.suffix(4)),
+                                 metadataHash: write.metadataHash, version: server.tokenVersion, time: now)
+        }
+        guard let session, write.sessionId == session.id else { return }
+        if [.register, .intent].contains(write.operation), server.linkState == "link_pending",
+           server.intentRequestId == write.key {
+            intent = Owned(sessionId: session.id, key: write.key)
+        }
+        if write.operation == .link, server.linkState == "linked", server.linkRequestId == write.key {
+            link = Owned(sessionId: session.id, key: write.key, verified: server.linkVerified)
+            authBlock = nil
         }
     }
 }

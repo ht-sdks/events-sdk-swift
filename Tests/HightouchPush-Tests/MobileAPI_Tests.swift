@@ -25,13 +25,15 @@ final class MobileAPI_Tests: XCTestCase {
                                credential: credential, jwt: jwt)
     }
 
-    func testGoldenRequestsAndPersistedReplays() throws {
-        // Pinned to the strict schemas and routing in hightouch @ 72c3159b.
+    func testGoldenRequests() throws {
         let fixtures: [(MobileOperation, String, String, [String: Any], String?)] = [
             (.register, "POST", "devices",
-             ["deviceId": device, "token": "01af", "platform": "ios", "startPaused": true,
+             ["deviceId": device, "token": "01af", "platform": "ios", "startLinkIntent": true,
               "metadata": ["osNotificationPermission": "not_determined", "os": "iOS"]],
-             #"{"deviceId":"\#(device)","metadata":{"os":"iOS","osNotificationPermission":"not_determined"},"platform":"ios","startPaused":true,"token":"01af"}"#),
+             #"{"deviceId":"\#(device)","metadata":{"os":"iOS","osNotificationPermission":"not_determined"},"platform":"ios","startLinkIntent":true,"token":"01af"}"#),
+            (.register, "POST", "devices",
+             ["deviceId": device, "token": "01af", "platform": "ios"],
+             #"{"deviceId":"\#(device)","platform":"ios","token":"01af"}"#),
             (.token, "PUT", "devices/token",
              ["deviceId": device, "expectedTokenVersion": 5, "token": "ffee", "metadata": ["locale": "en_US"]],
              #"{"deviceId":"\#(device)","expectedTokenVersion":5,"metadata":{"locale":"en_US"},"token":"ffee"}"#),
@@ -64,12 +66,7 @@ final class MobileAPI_Tests: XCTestCase {
         for (op, method, path, fields, expected) in fixtures {
             let keyed = [.register, .token, .intent, .link, .logout, .wipe].contains(op)
             let model = try MobileRequest(operation: op, key: keyed ? key : nil, fields: fields)
-            let saved = try JSONEncoder().encode(model)
-            let restored = try JSONDecoder().decode(MobileRequest.self, from: saved)
-            XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains(secret))
-            XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains(jwt))
-            XCTAssertEqual(restored.body, model.body)
-            let request = try wire(restored, jwt: jwt)
+            let request = try wire(model, jwt: jwt)
             XCTAssertEqual(request.url?.absoluteString, "\(base)/\(path)")
             XCTAssertNil(request.url?.query)
             XCTAssertEqual(request.httpMethod, method)
@@ -104,6 +101,9 @@ final class MobileAPI_Tests: XCTestCase {
             (.register, ["deviceId": device, "token": "AA", "platform": "ios"]),
             (.register, ["deviceId": device, "token": "a", "platform": "ios"]),
             (.register, ["deviceId": device, "platform": "ios"]),
+            (.register, ["deviceId": device, "token": "aa", "platform": "ios", "startLinkIntent": 1]),
+            (.register, ["deviceId": device, "token": "aa", "platform": "ios", "startLinkIntent": "true"]),
+            (.register, ["deviceId": device, "token": "aa", "platform": "ios", "startLinkIntent": NSNull()]),
             (.register, ["deviceId": device, "token": "aa", "platform": "ios", "metadata": ["jwt": jwt]]),
             (.state, ["deviceId": "22222222-2222-1222-8222-2222222222bb"]),
             (.state, ["deviceId": "22222222-2222-4222-0222-2222222222bb"]),
@@ -122,11 +122,11 @@ final class MobileAPI_Tests: XCTestCase {
         ])
         XCTAssertNil(try wire(logout, jwt: nil).value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent"))
         let register = try MobileRequest(operation: .register, fields: [
-            "deviceId": device, "token": "abcd", "platform": "ios",
+            "deviceId": device, "token": "abcd", "platform": "ios", "startLinkIntent": false,
             "metadata": ["sdkVersion": "2", "timezone": "not/a/zone", "os": "a\n", "deviceModel": String(repeating: "🦉", count: 129)]
         ])
         XCTAssertEqual(register.bodyFields["metadata"] as? [String: String], ["sdkVersion": "2"])
-        XCTAssertNil(register.bodyFields["startPaused"])
+        XCTAssertEqual(register.bodyFields["startLinkIntent"] as? Bool, false)
         XCTAssertFalse(String(reflecting: register).contains("abcd"))
     }
 
@@ -155,21 +155,18 @@ final class MobileAPI_Tests: XCTestCase {
         XCTAssertEqual(register.bodyFields["metadata"] as? [String: String], ["deviceModel": joined])
     }
 
-    func testJournalChecksRequiredKeyAndPreservesOriginalBytes() throws {
-        let bytes = Data(#"{ "expectedLinkVersion": 0, "deviceId": "\#(device)" }"#.utf8)
-        var stored = ["operation": "intent", "body": bytes.base64EncodedString(), "key": key]
-        func restore() throws -> MobileRequest {
-            try JSONDecoder().decode(MobileRequest.self, from: JSONEncoder().encode(stored))
+    func testLifecycleKeysAndCredentialScope() throws {
+        let fields: [String: Any] = ["deviceId": app, "expectedLinkVersion": 0]
+        XCTAssertThrowsError(try MobileRequest(operation: .state, key: key, fields: ["deviceId": device]))
+        XCTAssertThrowsError(try MobileRequest(operation: .intent, key: "invalid", fields: fields))
+        for operation in [MobileOperation.intent, .logout] {
+            let request = try MobileRequest(operation: operation, fields: fields)
+            XCTAssertNotNil(request.key)
+            XCTAssertThrowsError(try wire(request, jwt: nil))
         }
-        XCTAssertEqual(try wire(restore(), jwt: nil).httpBody, bytes)
-        stored["key"] = nil
-        XCTAssertThrowsError(try restore())
-        stored["key"] = key
-        stored["body"] = Data("{}".utf8).base64EncodedString()
-        XCTAssertThrowsError(try restore())
     }
 
-    func testLimitIsOnFinalUTF8BytesAndJWTIsNotFrozen() throws {
+    func testLimitIsOnFinalUTF8BytesAndJWTIsSuppliedAtSendTime() throws {
         func link(_ id: String) throws -> MobileRequest {
             try MobileRequest(operation: .link, key: key, fields: [
                 "deviceId": device, "expectedLinkVersion": 1, "intentRequestId": intent, "userId": id
@@ -185,10 +182,10 @@ final class MobileAPI_Tests: XCTestCase {
             XCTAssertEqual($0 as? MobileRequestError, .payloadTooLarge)
         }
         let first = try wire(request, jwt: nil)
-        let replay = try wire(request, jwt: jwt)
+        let authorized = try wire(request, jwt: jwt)
         XCTAssertNil(first.value(forHTTPHeaderField: "Authorization"))
-        XCTAssertEqual(replay.value(forHTTPHeaderField: "Authorization"), "Bearer \(jwt)")
-        XCTAssertEqual(first.httpBody, replay.httpBody)
+        XCTAssertEqual(authorized.value(forHTTPHeaderField: "Authorization"), "Bearer \(jwt)")
+        XCTAssertEqual(first.httpBody, authorized.httpBody)
         for invalid in ["a.b.c\r\n", "a.b.c,d", "a.b", "a.b." + String(repeating: "c", count: 4093)] {
             XCTAssertThrowsError(try wire(request, jwt: invalid))
         }
@@ -202,7 +199,7 @@ final class MobileAPI_Tests: XCTestCase {
 
     func testReceiptsAreNestedIncludingGuestNoOpAndReplayWarnings() throws {
         let state = try MobileRequest(operation: .state, fields: ["deviceId": device, "requestId": key])
-        let snapshot = #""deviceId":"\#(device)","linkState":"guest","linkVersion":0,"tokenVersion":1,"stateSeq":1,"providerStatus":"invalid","linkVerified":false,"guestPaused":true"#
+        let snapshot = #""deviceId":"\#(device)","linkState":"guest","linkVersion":0,"tokenVersion":1,"stateSeq":1,"providerStatus":"invalid","linkVerified":false"#
         let bare = #"{"requestId":"\#(key)","outcome":"unchanged","data":{\#(snapshot)}}"#
         guard case .success(let read) = decode(200, bare, for: state) else { return XCTFail() }
         XCTAssertNil(read.receipt)
@@ -242,10 +239,18 @@ final class MobileAPI_Tests: XCTestCase {
         XCTAssertEqual(unverified.warning, "jwt_missing")
         XCTAssertTrue(unverified.data.isEmpty)
         let read = try MobileRequest(operation: .guestRead, fields: ["deviceId": device, "topicId": topic, "expectedLinkVersion": 0])
-        let guest = #"{"requestId":"\#(key)","outcome":"unchanged","data":{"topicId":"\#(topic)","consentVersion":"v2","consentStatus":"subscribed","guestPaused":true,"source":"default"}}"#
+        let guest = #"{"requestId":"\#(key)","outcome":"unchanged","data":{"topicId":"\#(topic)","consentVersion":"v2","consentStatus":"subscribed","source":"default"}}"#
         guard case .success(let value) = decode(200, guest, for: read) else { return XCTFail() }
-        XCTAssertEqual(value.data["guestPaused"] as? Bool, true)
+        XCTAssertEqual(value.data["consentVersion"] as? String, "v2")
         guard case .ambiguous = decode(200, accepted, for: read) else { return XCTFail() }
+        let guestWrite = try MobileRequest(operation: .guestWrite, fields: [
+            "deviceId": device, "expectedLinkVersion": 0, "topicId": topic,
+            "consentStatus": "subscribed", "expectedConsentVersion": "v2"
+        ])
+        let explicit = #"{"requestId":"\#(key)","outcome":"unchanged","data":{"topicId":"\#(topic)","consentVersion":"v3","consentStatus":"subscribed","source":"explicit"}}"#
+        guard case .success(let saved) = decode(200, explicit, for: guestWrite) else { return XCTFail() }
+        XCTAssertEqual(saved.data["source"] as? String, "explicit")
+        XCTAssertEqual(saved.data["consentVersion"] as? String, "v3")
     }
 
     func testStatusFirstAndSanitizedErrors() throws {
@@ -259,8 +264,7 @@ final class MobileAPI_Tests: XCTestCase {
             (409, #"{"code":"installation_invalid"}"#, "http_409"),
             (400, #"{"code":"\#(jwt)"}"#, "http_400"),
             (503, #"{"code":"verification_unavailable"}"#, "verification_unavailable"),
-            (503, #"{"code":"policy_unavailable"}"#, "policy_unavailable"),
-            (503, #"{"code":"operation_paused"}"#, "operation_paused")
+            (503, #"{"code":"policy_unavailable"}"#, "policy_unavailable")
         ]
         for (status, body, expected) in cases {
             guard case .failure(let code, let actual, let retry) = decode(status, body, for: request, retry: "45") else {

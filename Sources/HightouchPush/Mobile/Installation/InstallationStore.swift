@@ -15,7 +15,13 @@ protocol InstallationStoring {
 #if canImport(Security)
 typealias DefaultInstallationStore = KeychainInstallationStore
 #else
-typealias DefaultInstallationStore = FileInstallationStore
+// Unsupported hosts can compile the facade, but never persist a secret outside Keychain.
+struct DefaultInstallationStore: InstallationStoring {
+    func read(_ key: String) throws -> InstallationCredential? { throw InstallationStoreError.inaccessible }
+    func add(_ credential: InstallationCredential, for key: String) throws { throw InstallationStoreError.inaccessible }
+    func update(_ credential: InstallationCredential, for key: String) throws { throw InstallationStoreError.inaccessible }
+    func delete(_ key: String) throws { throw InstallationStoreError.inaccessible }
+}
 #endif
 
 enum InstallationResolution: Equatable {
@@ -46,8 +52,7 @@ struct InstallationResolver {
 
         let fresh = try InstallationCredential.mint()
         if stored != nil {
-            // Replace the entire orphan atomically. A delete/add gap could lose the only
-            // evidence of reinstall and incorrectly allow a legacy session seed on restart.
+            // Replace the entire orphan atomically; a reinstall must not adopt its device ID.
             try store.update(fresh, for: key)
         } else {
             try store.add(fresh, for: key)
@@ -56,35 +61,5 @@ struct InstallationResolver {
             throw InstallationStoreError.verificationFailed
         }
         return .created(fresh, reinstalled: stored != nil)
-    }
-}
-
-/// Injectable for tests. Never used as a fallback for an inaccessible persistent store.
-final class InMemoryInstallationStore: InstallationStoring {
-    private var items: [String: InstallationCredential] = [:]
-    private let lock = NSLock()
-
-    func read(_ key: String) throws -> InstallationCredential? {
-        lock.withLock { items[key] }
-    }
-
-    func add(_ credential: InstallationCredential, for key: String) throws {
-        try lock.withLock {
-            guard items[key] == nil else { throw InstallationStoreError.duplicate }
-            items[key] = credential
-        }
-    }
-
-    func update(_ credential: InstallationCredential, for key: String) throws {
-        try lock.withLock {
-            guard items[key] != nil else { throw InstallationStoreError.notFound }
-            items[key] = credential
-        }
-    }
-
-    func delete(_ key: String) throws {
-        try lock.withLock {
-            guard items.removeValue(forKey: key) != nil else { throw InstallationStoreError.notFound }
-        }
     }
 }

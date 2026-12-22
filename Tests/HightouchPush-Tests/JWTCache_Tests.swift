@@ -196,7 +196,7 @@ final class JWTCache_Tests: XCTestCase {
             wait(for: [completed], timeout: 2)
             reply?.resume(returning: "a.b.stale")
         }
-        assertNoLateWrites(sessions: ["reset", "setter", "explicit"])
+        assertNoLateWrites(session: "explicit", cleared: ["reset", "setter"])
     }
 
     func testTimeoutDoesNotWaitForProviderOrConsumeANewerRequest() {
@@ -228,14 +228,15 @@ final class JWTCache_Tests: XCTestCase {
             reply?.resume(returning: "a.b.stale")
         }
         wait(for: [completed], timeout: 2)
-        assertNoLateWrites(sessions: ["s"])
+        assertNoLateWrites(session: "s")
     }
 
-    private func assertNoLateWrites(sessions: [String]) {
+    private func assertNoLateWrites(session: String, cleared: [String] = []) {
         let checked = expectation(description: "late provider replies discarded")
         queue.asyncAfter(deadline: .now() + 0.1) { [cache] in
-            for session in sessions {
-                XCTAssertEqual(cache.current(userId: "u", sessionId: session), "a.b.new")
+            XCTAssertEqual(cache.current(userId: "u", sessionId: session), "a.b.new")
+            for previous in cleared {
+                XCTAssertNil(cache.current(userId: "u", sessionId: previous))
             }
             checked.fulfill()
         }

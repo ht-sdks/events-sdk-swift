@@ -2,12 +2,14 @@ import Foundation
 import Hightouch
 
 enum MobilePool: String, Codable {
-    case safety, registration, standard
+    case safety, registration, standard, hold, state, verification
 
     static func pool(_ op: MobileOperation, unsubscribe: Bool = false) -> Self {
         switch op {
         case .register: return .registration
-        case .intent, .logout, .wipe: return .safety
+        case .intent: return .hold
+        case .state: return .state
+        case .logout, .wipe: return .safety
         case .guestWrite, .profileWrite: return unsubscribe ? .safety : .standard
         default: return .standard
         }
@@ -60,14 +62,7 @@ struct MobileGate {
 }
 
 struct MobileScheduler {
-    enum Action: Equatable {
-        case write(MobileOperation), probe(MobileOperation?), finishLogout, finishWipe, idle
-
-        var isProbe: Bool {
-            if case .probe = self { return true }
-            return false
-        }
-    }
+    enum Action: Equatable { case write(MobileOperation), probe, finishWipe, idle }
     let now: Date
     let launch: String
     let gate: MobileGate
@@ -86,96 +81,91 @@ struct MobileScheduler {
         return op.rawValue + ":" + mobileHash(Data(input.utf8))
     }
 
+    // Only set after a successful evidence read (or a negative registration
+    // probe). A restart always asks the server again before retrying.
+    var retryKey: String?
+
+    func canRepeat(_ write: InFlight, _ r: MobileRecord) -> Bool {
+        gate.open && r.observed?.launch == launch && write.tokenHash == r.observed?.hash &&
+            write.metadataHash == metadata.hash && (0..<86400).contains(now.timeIntervalSince(write.at))
+    }
+
     func next(_ r: MobileRecord) -> Action {
         func ready(_ op: MobileOperation) -> Bool {
-            !parked.contains(op) && (r.floors[.pool(op)] ?? .distantPast) <= now &&
-                r.blocked[fingerprint(op, r)] == nil
+            let safety = r.wipe || r.unlinking || r.stateProbe == .unsubscribe
+            if let failure = r.failures[op], failure.blocked != nil, failure.input == fingerprint(op, r) { return false }
+            return (safety || !parked.contains(op)) && (r.floors[.pool(op)] ?? .distantPast) <= now
         }
+        func send(_ op: MobileOperation) -> Action { ready(op) ? .write(op) : .idle }
         guard gate.enabled else { return .idle }
-        if r.wipe != nil {
-            guard !r.retired && (r.state == .confirmed || r.lastRegistrationSend != nil) else { return .finishWipe }
-            guard ready(.wipe) else { return .idle }
-            if r.attempts[.wipe]?.phase == .conflict { return ready(.state) ? .probe(.wipe) : .idle }
-            return .write(.wipe) // A state read cannot find a revocation receipt.
-        }
-        if let logout = r.logout {
-            guard ready(.logout) else { return .idle }
-            if r.attempts[.logout]?.phase == .conflict { return ready(.state) ? .probe(.logout) : .idle }
-            if (logout.probe || r.attempts[.logout]?.phase == .uncertain) && ready(.state) {
-                return .probe(.logout)
-            }
-            if (r.snapshot == nil || r.snapshot?.linkState == "guest") && logout.cancel.isEmpty {
-                return .finishLogout
-            }
-            return .write(.logout)
-        }
+        if r.wipe && (r.retired || (r.snapshot == nil && r.registrationSent == nil)) { return .finishWipe }
         guard !r.retired else { return .idle }
-        if r.stateProbe == .unsubscribe && ready(.state) { return .probe(nil) }
-        guard gate.open, !configurationBlocked else { return .idle }
-        if r.stateProbe == .ordinary && ready(.state) { return .probe(nil) }
-        for op in [MobileOperation.register, .intent, .token, .link] {
-            if let attempt = r.attempts[op], attempt.phase != .ready {
-                return ready(.state) ? .probe(op) : .idle
+        if r.wipe && r.stateProbe == nil { return send(.wipe) }
+        if !r.wipe && !r.unlinking && r.stateProbe != .unsubscribe && (!gate.collection || configurationBlocked) {
+            return .idle
+        }
+        if r.stateProbe != nil || (r.inFlight != nil && retryKey != r.inFlight?.key) {
+            return ready(.state) ? .probe : .idle
+        }
+        if let write = r.inFlight {
+            if write.operation == .register && !canRepeat(write, r) {
+                if !r.unlinking && r.observed?.launch != launch { return .idle }
+                return ready(.state) ? .probe : .idle
             }
+            if write.operation == .intent && write.sessionId != r.session?.id { return send(.logout) }
+            if write.operation == .logout { return send(.logout) }
         }
+        if r.unlinking && r.snapshot != nil { return send(.logout) }
+        guard gate.collection, !configurationBlocked else { return .idle }
         let fresh = r.observed?.launch == launch
-        if r.state == .unconfirmed { return fresh && ready(.register) ? .write(.register) : .idle }
-        let needsLink = r.session != nil && r.confirmed == nil
-        if needsLink && r.intent?.sessionId != r.session?.id {
-            return ready(.intent) ? .write(.intent) : .idle
-        }
-        if let token = r.observed, ready(.token), fresh || token.hash == r.acknowledged?.hash {
+        guard r.snapshot != nil else { return fresh ? send(.register) : .idle }
+        let signingIn = r.session != nil && r.confirmed == nil
+        if signingIn && r.intent == nil { return send(.intent) }
+        if let token = r.observed, ready(.token) {
             let changed = token.hash != r.acknowledged?.hash
-            let due = now.timeIntervalSince(r.acknowledged?.time ?? .distantPast) >= interval
-            if changed || due || metadata.hash != r.acknowledged?.metadataHash { return .write(.token) }
+            let age = now.timeIntervalSince(r.acknowledged?.time ?? .distantPast)
+            let heartbeat = age >= interval || age < 0 || metadata.hash != r.acknowledged?.metadataHash
+            if changed ? fresh : heartbeat && r.snapshot?.providerStatus == "active" { return .write(.token) }
         }
-        if needsLink && r.authBlock == nil && ready(.link) { return .write(.link) }
+        if signingIn && r.authBlock == nil && (r.floors[.verification] ?? .distantPast) <= now { return send(.link) }
         return .idle
     }
 
-    func attempt(_ op: MobileOperation, _ r: MobileRecord) throws -> MobileAttempt {
-        let fingerprint = fingerprint(op, r)
-        let version = op == .token ? r.snapshot?.tokenVersion : r.snapshot?.linkVersion ?? 0
+    func request(_ op: MobileOperation, _ r: MobileRecord) throws -> (MobileRequest, InFlight) {
+        let previous = r.inFlight
+        var write = InFlight(operation: op, key: mobileID(), sessionId: r.session?.id, at: now)
         var fields: [String: Any] = ["deviceId": r.deviceId]
-        var cancel: String?
         switch op {
         case .register, .token:
             fields["token"] = r.observed?.value
-            if !r.omitMetadata.contains(fingerprint) { fields["metadata"] = metadata.fields }
+            if r.omitMetadata != fingerprint(op, r) { fields["metadata"] = metadata.fields }
+            write.tokenHash = r.observed?.hash
+            write.metadataHash = metadata.hash
             if op == .register {
                 fields["platform"] = "ios"
-                if r.session != nil { fields["startPaused"] = true }
-            } else { fields["expectedTokenVersion"] = version }
+                // A negative read may race the first POST. Only regenerate the
+                // original inputs under its key, even if logout intervened.
+                if let previous, previous.operation == .register { write = previous }
+                if write.sessionId != nil { fields["startLinkIntent"] = true }
+            } else { fields["expectedTokenVersion"] = r.snapshot?.tokenVersion }
         case .intent, .link, .logout, .wipe:
-            fields["expectedLinkVersion"] = version
+            fields["expectedLinkVersion"] = r.snapshot?.linkVersion ?? 0
+            if let previous, previous.operation == op {
+                let lifetime: TimeInterval = op == .wipe ? 30 * 86400 : 86400
+                if (0..<lifetime).contains(now.timeIntervalSince(previous.at)) { write = previous }
+                // A new cancellation still fences the original hold, not its expired DELETE.
+                if op == .logout { write.cancel = previous.cancel }
+            }
             if op == .link {
                 fields["intentRequestId"] = r.intent?.key
                 fields["userId"] = r.session?.userId
             } else if op == .logout {
-                cancel = r.snapshot?.linkState == "guest" ? r.logout?.cancel.keys.sorted().first : r.snapshot?.intentRequestId
-                fields["cancelIntent"] = cancel
+                if r.snapshot?.linkState != "guest" { write.cancel = r.snapshot?.intentRequestId }
+                else if previous?.operation == .intent { write.cancel = previous?.key }
+                fields["cancelIntent"] = write.cancel
             }
-        default: preconditionFailure("Only lifecycle writes are journaled")
+        default: throw MobileRequestError.invalidRequest
         }
-        // A queued post-barrier login does not change the DELETE. A new link
-        // version, cancel target or expired receipt does require a new key.
-        let receiptLifetime: TimeInterval = op == .wipe ? 30 * 86400 : 86400
-        if var old = r.attempts[op], old.generation == r.generation,
-           old.fingerprint == fingerprint, old.expectedVersion == version, old.cancel == cancel,
-           now.timeIntervalSince(old.created) < receiptLifetime,
-           op == .wipe || op == .logout || old.sessionId == r.session?.id {
-            old.phase = .uncertain
-            old.lastSent = now
-            old.replayed = true
-            return old
-        }
-        let request = try MobileRequest(operation: op, key: mobileID(), fields: fields)
-        let expectedTokenResult = op == .token ? r.acknowledged.map {
-            $0.version + ($0.hash == r.observed?.hash ? 0 : 1)
-        } : nil
-        return MobileAttempt(request: request, generation: r.generation, sessionId: r.session?.id,
-                             fingerprint: fingerprint, created: now, lastSent: now,
-                             token: fields["token"] as? String, metadataHash: metadata.hash,
-                             expectedVersion: version, expectedTokenResult: expectedTokenResult, cancel: cancel)
+        return (try MobileRequest(operation: op, key: write.key, fields: fields), write)
     }
 }

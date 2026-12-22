@@ -28,7 +28,7 @@ enum MobileOperation: String, Codable, CaseIterable {
         let choice: Set<String> = ["topicId", "expectedConsentVersion", "consentStatus"]
         switch self {
         case .register:
-            return Route("POST", "devices", ["deviceId", "token", "platform"], optional: ["metadata", "startPaused"])
+            return Route("POST", "devices", ["deviceId", "token", "platform"], optional: ["metadata", "startLinkIntent"])
         case .token:
             return Route("PUT", "devices/token", ["deviceId", "token", "expectedTokenVersion"], optional: ["metadata"])
         case .intent:
@@ -66,19 +66,13 @@ enum MobileRequestError: Error {
     case invalidRequest, payloadTooLarge, invalidJWT
 }
 
-/// Journal only the stable inputs. Neither credential is part of a replay; the caller
-/// must supply them again at send time, including a possibly refreshed bearer token.
-struct MobileRequest: Codable, CustomStringConvertible {
+/// In-memory wire inputs. Credentials are supplied only at send time.
+struct MobileRequest: CustomStringConvertible {
     let operation: MobileOperation
     let key: String?
     let body: Data?
-    private let deletion: Deletion?
-
-    private struct Deletion: Codable {
-        let deviceId: String
-        let expectedLinkVersion: Int
-        let cancelIntent: String?
-    }
+    private let fields: [String: Any]
+    var bodyFields: [String: Any] { body == nil ? [:] : fields }
 
     private static let maxBodySize = 16 * 1024
 
@@ -93,41 +87,14 @@ struct MobileRequest: Codable, CustomStringConvertible {
             self.key = nil
         }
 
-        let input = try Self.validated(fields, for: operation)
+        self.fields = try Self.validated(fields, for: operation)
         if operation.route.method == "DELETE" {
-            guard let id = input["deviceId"] as? String, let version = input["expectedLinkVersion"] as? Int else {
-                throw MobileRequestError.invalidRequest
-            }
-            deletion = Deletion(deviceId: id, expectedLinkVersion: version, cancelIntent: input["cancelIntent"] as? String)
             body = nil
         } else {
-            deletion = nil
-            guard JSONSerialization.isValidJSONObject(input) else { throw MobileRequestError.invalidRequest }
-            let bytes = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
+            guard JSONSerialization.isValidJSONObject(self.fields) else { throw MobileRequestError.invalidRequest }
+            let bytes = try JSONSerialization.data(withJSONObject: self.fields, options: [.sortedKeys])
             guard bytes.count <= Self.maxBodySize else { throw MobileRequestError.payloadTooLarge }
             body = bytes
-        }
-    }
-
-    // Reject corrupt attempts while loading the journal, before the engine can use
-    // a missing receipt key. Validate the body without ever re-encoding its bytes.
-    init(from decoder: Decoder) throws {
-        let stored = try decoder.container(keyedBy: CodingKeys.self)
-        operation = try stored.decode(MobileOperation.self, forKey: .operation)
-        key = try stored.decodeIfPresent(String.self, forKey: .key)
-        body = try stored.decodeIfPresent(Data.self, forKey: .body)
-        deletion = try stored.decodeIfPresent(Deletion.self, forKey: .deletion)
-        guard operation.isLifecycleWrite == (key != nil),
-              (operation.route.method == "DELETE") == (deletion != nil),
-              (body == nil) == (deletion != nil) else { throw MobileRequestError.invalidRequest }
-        if let key, try Self.uuid(key) != key { throw MobileRequestError.invalidRequest }
-        if let deletion {
-            var fields: [String: Any] = ["deviceId": deletion.deviceId, "expectedLinkVersion": deletion.expectedLinkVersion]
-            fields["cancelIntent"] = deletion.cancelIntent
-            _ = try Self.validated(fields, for: operation)
-        } else {
-            guard let body, body.count <= Self.maxBodySize else { throw MobileRequestError.payloadTooLarge }
-            _ = try Self.validated(bodyFields, for: operation)
         }
     }
 
@@ -148,7 +115,7 @@ struct MobileRequest: Codable, CustomStringConvertible {
             case "expectedLinkVersion", "expectedTokenVersion":
                 guard let version = value as? Int, !Self.isBoolean(value),
                       (0...9_007_199_254_740_991).contains(Int64(version)) else { throw MobileRequestError.invalidRequest }
-            case "startPaused", "intentOnly":
+            case "startLinkIntent", "intentOnly":
                 guard Self.isBoolean(value) else { throw MobileRequestError.invalidRequest }
             case "platform":
                 guard value as? String == "ios" else { throw MobileRequestError.invalidRequest }
@@ -203,14 +170,9 @@ struct MobileRequest: Codable, CustomStringConvertible {
         }
     }
 
-    var bodyFields: [String: Any] {
-        guard let body else { return [:] }
-        return (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
-    }
-
     func urlRequest(environment: MobileEnvironment, credential: InstallationCredential, jwt: String?) throws -> URLRequest {
         let route = operation.route
-        guard operation.isProfile || (deletion?.deviceId ?? bodyFields["deviceId"] as? String) == credential.deviceId else {
+        guard operation.isProfile || fields["deviceId"] as? String == credential.deviceId else {
             throw MobileRequestError.invalidRequest
         }
         let url = environment.baseURL.appendingPathComponent(route.path)
@@ -227,13 +189,14 @@ struct MobileRequest: Codable, CustomStringConvertible {
             guard JWTCache.valid(jwt) else { throw MobileRequestError.invalidJWT }
             result.setValue("Bearer \(jwt)", forHTTPHeaderField: "Authorization")
         }
-        if let deletion {
-            result.setValue(deletion.deviceId, forHTTPHeaderField: "X-Hightouch-Device-Id")
-            result.setValue(String(deletion.expectedLinkVersion), forHTTPHeaderField: "X-Hightouch-Link-Version")
-            result.setValue(deletion.cancelIntent, forHTTPHeaderField: "X-Hightouch-Cancel-Intent")
-        } else {
+        if let body {
             result.setValue("application/json", forHTTPHeaderField: "Content-Type")
             result.httpBody = body
+        } else {
+            guard let version = fields["expectedLinkVersion"] as? Int else { throw MobileRequestError.invalidRequest }
+            result.setValue(credential.deviceId, forHTTPHeaderField: "X-Hightouch-Device-Id")
+            result.setValue(String(version), forHTTPHeaderField: "X-Hightouch-Link-Version")
+            result.setValue(fields["cancelIntent"] as? String, forHTTPHeaderField: "X-Hightouch-Cancel-Intent")
         }
         return result
     }

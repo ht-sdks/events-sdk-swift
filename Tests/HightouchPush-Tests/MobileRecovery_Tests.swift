@@ -44,7 +44,7 @@ final class RecoveryFixture {
         store.boundary = inputs.check
         records = store
         host = MobileHost(gate: { MobileGate(enabled: inputs.enabled, collection: inputs.collection) },
-                          analyticsUser: { inputs.user }, cachedToken: { inputs.cached }, interval: 3600)
+                          cachedToken: { inputs.cached }, interval: 3600)
     }
 
     deinit {
@@ -131,7 +131,7 @@ final class MobileRecovery_Tests: XCTestCase {
         f.engine.trigger()
         XCTAssertFalse(f.inFlight)
         XCTAssertEqual(f.record?.snapshot?.linkState, "guest")
-        XCTAssertNil(f.record?.desired)
+        XCTAssertNil(f.record?.session)
         XCTAssertNil(f.server.devices[id]?.user)
         XCTAssertEqual(f.operations.filter { $0 == .link }.count, 1)
     }
@@ -143,7 +143,7 @@ final class MobileRecovery_Tests: XCTestCase {
         let intent = try f.server.take(.intent)
         f.inputs.collection = false
         f.engine.logout()
-        XCTAssertNotNil(try f.records.load(f.environment)?.logout?.cancel[try XCTUnwrap(intent.key)])
+        XCTAssertEqual(try f.records.load()?.inFlight?.key, intent.key)
         try f.answer(.state)
         let cancel = try f.server.take(.logout)
         XCTAssertEqual(try cancel.wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent"), intent.key)
@@ -151,10 +151,9 @@ final class MobileRecovery_Tests: XCTestCase {
         f.launch()
         let probe = try f.answer(.state)
         XCTAssertEqual(probe.fields["requestId"] as? String, cancel.key)
-        XCTAssertNil(f.record?.logout)
+        XCTAssertEqual(f.record?.unlinking, false)
         XCTAssertFalse(f.inFlight)
         XCTAssertEqual(f.server.devices[id]?.sequence, 1)
-        XCTAssertEqual(f.server.devices[id]?.paused, false)
         guard case .failure("stale_link", 409, _) = try f.server.apply(intent) else {
             return XCTFail("A late intent must not attach after the guest cancel")
         }
@@ -185,7 +184,7 @@ final class MobileRecovery_Tests: XCTestCase {
             XCTAssertEqual(try unlink.wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent"), current)
             intent.reply(late)
             XCTAssertFalse(f.inFlight)
-            XCTAssertNil(f.record?.logout)
+            XCTAssertEqual(f.record?.unlinking, false)
             XCTAssertEqual(f.record?.snapshot?.linkState, "guest")
             XCTAssertNil(f.server.devices[id]?.intent)
         }
@@ -242,7 +241,7 @@ final class MobileRecovery_Tests: XCTestCase {
         f.launch()
         f.engine.observe("aaaa", fromOS: true)
         let first = try f.server.take(.register)
-        XCTAssertEqual(try f.records.load(f.environment)?.attempts[.register]?.key, first.key)
+        XCTAssertEqual(try f.records.load()?.inFlight?.key, first.key)
         f.inputs.cached = "aaaa"
         f.launch()
         let probe = try f.answer(.state)
@@ -308,8 +307,7 @@ final class MobileRecovery_Tests: XCTestCase {
         f.engine.observe("bbbb", fromOS: true)
         let fresh = try f.answer(.register)
         XCTAssertNotEqual(fresh.credential.deviceId, old)
-        XCTAssertEqual(fresh.fields["startPaused"] as? Bool, true)
-        try f.answer(.intent)
+        XCTAssertEqual(fresh.fields["startLinkIntent"] as? Bool, true)
         try f.answer(.link)
         XCTAssertEqual(f.server.devices[fresh.credential.deviceId]?.user, "B")
     }
@@ -331,7 +329,7 @@ final class MobileRecovery_Tests: XCTestCase {
             f.engine.trigger()
             XCTAssertFalse(f.inFlight)
             XCTAssertEqual(keys.count, 3)
-            XCTAssertEqual(f.record?.blocked.values.first, code)
+            XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, code)
             XCTAssertEqual(f.server.devices[id]?.sequence, op == .link ? 2 : 1)
         }
     }
@@ -349,7 +347,7 @@ final class MobileRecovery_Tests: XCTestCase {
             XCTAssertNotEqual(first.key, fallback.key)
             f.engine.trigger()
             XCTAssertFalse(f.inFlight)
-            XCTAssertEqual(f.record?.blocked.values.first, "invalid_request")
+            XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, "invalid_request")
             f.engine.observe("cccc", fromOS: true)
             let changed = try f.answer(op)
             XCTAssertNotNil(changed.fields["metadata"])
@@ -363,12 +361,13 @@ final class MobileRecovery_Tests: XCTestCase {
         for _ in 0..<3 {
             f.engine.observe("bbbb", fromOS: true)
             try f.answer(.token, with: .failure(code: "token_occupied", status: 409, retryAfter: nil))
+            try f.answer(.state)
             XCTAssertFalse(f.inFlight)
         }
         f.engine.observe("bbbb", fromOS: true)
         XCTAssertFalse(f.inFlight)
-        XCTAssertEqual(f.record?.blocked.values.first, "token_occupied")
-        XCTAssertEqual(f.operations, [.register, .token, .token, .token])
+        XCTAssertEqual(f.record?.failures.values.compactMap(\.blocked).first, "token_occupied")
+        XCTAssertEqual(f.operations, [.register, .token, .state, .token, .state, .token, .state])
         XCTAssertEqual(f.engine.view.deviceId, id)
         XCTAssertEqual(f.server.devices[id]?.token, "aaaa")
         f.engine.observe("cccc", fromOS: true)
@@ -396,18 +395,18 @@ final class MobileRecovery_Tests: XCTestCase {
         f.engine.configure(next, host: f.host)
         XCTAssertNil(f.engine.view.deviceId)
         XCTAssertNil(try f.credentials.read(next.key))
-        XCTAssertEqual(try f.records.index().active, f.environment)
+        XCTAssertEqual(try f.records.load()?.environment, f.environment)
         // The intent advanced the old link version while the client still had 0.
         try f.drain()
         XCTAssertEqual(f.operations.last, .wipe)
         XCTAssertTrue(f.server.history.allSatisfy { $0.environment == f.environment })
         XCTAssertNil(f.server.devices[id])
-        XCTAssertNil(try f.records.load(f.environment))
+        XCTAssertNotEqual(try f.records.load()?.environment, f.environment)
         XCTAssertNil(try f.credentials.read(f.environment.key))
-        XCTAssertEqual(try f.records.index().active, next)
+        XCTAssertEqual(try f.records.load()?.environment, next)
         intent.reply(late)
         XCTAssertNil(f.record?.intent)
-        XCTAssertNil(f.record?.desired)
+        XCTAssertNil(f.record?.session)
         XCTAssertFalse(f.inFlight)
         f.engine.observe("bbbb", fromOS: true)
         let fresh = try f.answer(.register)
@@ -423,12 +422,12 @@ final class MobileRecovery_Tests: XCTestCase {
         f.engine.observe("aaaa", fromOS: false)
         f.engine.trigger()
         XCTAssertFalse(f.inFlight)
-        XCTAssertNil(f.record?.desired)
+        XCTAssertNil(f.record?.session)
         XCTAssertNil(f.record?.observed?.launch)
         f.engine.observe("bbbb", fromOS: true)
         let registration = try f.answer(.register)
         XCTAssertEqual(registration.fields["token"] as? String, "bbbb")
-        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNil(registration.fields["startLinkIntent"])
         XCTAssertNotNil(f.record?.guestVersion)
         XCTAssertFalse(f.inFlight)
     }
@@ -449,7 +448,7 @@ final class MobileRecovery_Tests: XCTestCase {
             XCTAssertFalse(f.inFlight)
             XCTAssertEqual(f.engine.view.unavailable, .credentialStorage)
             XCTAssertNil(f.engine.view.deviceId)
-            XCTAssertNil(try f.records.load(f.environment))
+            XCTAssertNotEqual(try f.records.load()?.environment, f.environment)
             // The Keychain precedes the ownership marker. A failed record write
             // may leave an orphan; it must never be used for registration.
             let orphan = try f.credentials.read(f.environment.key)
@@ -474,7 +473,7 @@ final class MobileRecovery_Tests: XCTestCase {
         f.launch(legacy: true)
         XCTAssertFalse(f.engine.view.legacy)
         XCTAssertFalse(f.inFlight)
-        XCTAssertEqual(try f.records.load(f.environment)?.wipe?.decommission, true)
+        XCTAssertEqual(try f.records.load()?.wipe, true)
         f.inputs.enabled = true
         f.engine.trigger()
         let wipe = try f.server.take(.wipe)
@@ -486,7 +485,7 @@ final class MobileRecovery_Tests: XCTestCase {
         let replay = try f.answer(.wipe)
         XCTAssertTrue(try replay.sameWrite(as: wipe))
         XCTAssertTrue(f.engine.view.legacy)
-        XCTAssertNil(try f.records.index().active)
+        XCTAssertNil(try f.records.load()?.environment)
         XCTAssertNil(try f.credentials.read(f.environment.key))
         XCTAssertNil(f.server.devices[id])
     }
@@ -504,7 +503,6 @@ final class MobileRecovery_Tests: XCTestCase {
             f.inputs.collection = true
             f.engine.trigger()
             try f.answer(.register)
-            try f.answer(.intent)
             try f.answer(.link)
             f.inputs.enabled = !disabled
             f.inputs.collection = disabled
@@ -552,13 +550,13 @@ final class MobileRecovery_Tests: XCTestCase {
         f.inputs.collection = false
         read.reply(.success(.init(outcome: "unchanged", warning: nil, snapshot: nil, receipt: nil, data: [
             "topicId": topic, "consentStatus": "subscribed", "source": "default",
-            "guestPaused": false, "consentVersion": "v1"
+            "consentVersion": "v1"
         ])))
         try f.answer(.guestWrite, with: .failure(code: "stale_link", status: 409, retryAfter: nil))
         try f.answer(.state)
         wait(for: [done], timeout: 3)
         var saved = try XCTUnwrap(f.record)
-        saved.blocked["blocked"] = "invalid_request"
+        saved.failures[.token] = .init(input: "blocked", blocked: "invalid_request")
         try f.records.save(saved)
         f.launch()
         XCTAssertFalse(f.inFlight)
@@ -716,15 +714,15 @@ final class MobileRecovery_Tests: XCTestCase {
         XCTAssertFalse(f.inFlight, context)
         XCTAssertNil(f.engine.view.unavailable, context)
         let record = f.record
-        XCTAssertNil(record?.logout, context)
-        XCTAssertNil(record?.wipe, context)
-        XCTAssertTrue(record?.attempts.isEmpty ?? decommission, context)
+        XCTAssertFalse(record?.unlinking == true, context)
+        XCTAssertFalse(record?.wipe == true, context)
+        XCTAssertNil(record?.inFlight, context)
         if scenario == .wipe || decommission {
             XCTAssertTrue(f.server.devices.isEmpty, context)
             XCTAssertNil(try f.credentials.read(f.environment.key), context)
             if decommission {
                 XCTAssertTrue(f.engine.view.legacy, context)
-                XCTAssertNil(try f.records.index().active, context)
+                XCTAssertNil(try f.records.load()?.environment, context)
             } else {
                 XCTAssertEqual(record?.deletion, .confirmed, context)
             }

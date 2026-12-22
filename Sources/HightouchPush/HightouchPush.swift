@@ -145,10 +145,16 @@ public final class HightouchPush {
 
     private static func initInternal(analytics: Analytics, config: HightouchPushConfig) {
         let config = normalizeConfig(config)
+        _analytics?.onPushResume = nil
         _analytics = analytics
         _config = config
         _apnsToken = UserDefaults.standard.data(forKey: apnsTokenKey)
         let binding = configureMobile(analytics: analytics, config: config)
+        if binding.mobile, let engine = binding.engine {
+            analytics.onPushResume = { [weak engine] in
+                engine?.trigger(refreshAuth: false)
+            }
+        }
         _currentUserId = binding.key == nil ? analytics.userId : nil
         let plugin = analytics.find(pluginType: DeviceIdPlugin.self) ?? DeviceIdPlugin()
         plugin.bind(binding, legacyStore: deviceIdStore)
@@ -418,9 +424,9 @@ extension HightouchPush {
             case .accepted: break
             }
             emit()
-            let session = engine.view.record?.desired?.id
+            let session = engine.view.record?.session?.id
             DispatchQueue.main.async {
-                guard let session, engine.view.record?.desired?.id == session else { return }
+                guard let session, engine.view.record?.session?.id == session else { return }
                 requestMobileToken()
             }
             return
@@ -451,7 +457,7 @@ extension HightouchPush {
     /// The userId of the currently identified user. Nil if no user is identified.
     public static var userId: String? {
         let binding = mobile
-        return binding.mobile ? binding.record?.desired?.userId : _currentUserId
+        return binding.mobile ? binding.record?.session?.userId : _currentUserId
     }
 
     /// The stable anonymous ID for this device. Generated on first launch, persists across sessions.
@@ -476,7 +482,7 @@ extension HightouchPush {
             // Before first unlock the push record may be unreadable even
             // though analytics still holds the previous user's identity.
             let record = binding.record
-            let signedIn = record?.desired != nil || (record == nil && analytics.userId != nil)
+            let signedIn = record?.session != nil || (record == nil && analytics.userId != nil)
             binding.engine?.logout()
             if signedIn { resetLocalUser() }
             return

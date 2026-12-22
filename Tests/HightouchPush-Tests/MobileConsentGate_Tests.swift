@@ -127,17 +127,45 @@ final class MobileConsentGate_Tests: XCTestCase {
         try f.register(linked: true)
         let guest = ConsentRequest(operation: .guestRead, pkid: nil, topicId: topic, status: nil, version: nil, jwt: nil)
         f.engine.logout()
+        XCTAssertEqual(f.record?.unlinking, true)
+        XCTAssertEqual(f.record?.wipe, false)
         XCTAssertEqual(try submit(f, read()), .deferred("unlinking"))
         XCTAssertEqual(try submit(f, guest), .notGuest)
         try f.answer(.logout)
+        XCTAssertEqual(f.record?.unlinking, false)
+        XCTAssertNotNil(f.record?.guestVersion)
         f.engine.logout(wipe: true)
+        XCTAssertEqual(f.record?.wipe, true)
         XCTAssertEqual(try submit(f, read()), .unavailable(.deletionPending))
         XCTAssertEqual(try submit(f, guest), .notGuest)
         try f.answer(.wipe)
         XCTAssertEqual(f.record?.state, .revoked)
+        XCTAssertEqual(f.record?.wipe, false)
         XCTAssertEqual(try submit(f, read()), .deferred("registration_required"))
         XCTAssertEqual(try submit(f, guest), .notGuest)
         XCTAssertFalse(f.inFlight)
+    }
+
+    func testGuestConsentUnavailableWhileRegistrationIntentAwaitsJWT() throws {
+        let f = try RecoveryFixture()
+        f.launch()
+        f.engine.identify("A")
+        f.engine.observe("aaaa", fromOS: true)
+        try f.answer(.register)
+        try f.answer(.link, with: .failure(code: "jwt_missing", status: 401, retryAfter: nil))
+        let guest = ConsentRequest(operation: .guestRead, pkid: nil, topicId: topic, status: nil, version: nil, jwt: nil)
+        XCTAssertEqual(try submit(f, guest), .notGuest)
+        XCTAssertEqual(f.record?.authBlock, .missing)
+        XCTAssertFalse(f.inFlight)
+        f.engine.logout()
+        try f.answer(.logout)
+        let result = try submit(f, guest) {
+            let call = try f.answer(.guestRead)
+            XCTAssertEqual(call.fields["expectedLinkVersion"] as? Int, 1)
+        }
+        guard case .loaded(let subscription) = result else { return XCTFail("Expected a new guest session") }
+        XCTAssertEqual(subscription.status, .subscribed)
+        XCTAssertEqual(f.operations, [.register, .link, .logout, .guestRead])
     }
 
     func testMissingAndInvalidatedInstallationsAreNotPendingDeletions() throws {

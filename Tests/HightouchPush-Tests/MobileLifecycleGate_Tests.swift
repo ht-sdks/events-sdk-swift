@@ -33,6 +33,8 @@ final class MobileLifecycleGate_Tests: XCTestCase {
         try f.register()
         f.engine.observe("bbbb", fromOS: true)
         let pending = try f.server.take(.token)
+        XCTAssertEqual(f.record?.inFlight?.key, pending.key)
+        XCTAssertEqual(f.record?.inFlight?.tokenHash, mobileHash(Data("bbbb".utf8)))
         let done = expectation(description: "read completes after evidence")
         f.engine.submit(.init(operation: .guestRead, pkid: nil, topicId: mobileID(), status: nil,
                               version: nil, jwt: nil)) { result in
@@ -42,29 +44,33 @@ final class MobileLifecycleGate_Tests: XCTestCase {
         XCTAssertEqual(f.engine.queue.sync { f.engine.pendingConsent.count }, 1)
         pending.reply(.failure(code: "stale_token", status: 409, retryAfter: nil))
         let probe = try f.answer(.state)
-        XCTAssertEqual(probe.fields["requestId"] as? String, pending.key)
+        // The server definitively refused this write; only a fresh snapshot is owed.
+        XCTAssertNil(probe.fields["requestId"])
         try f.answer(.guestRead, with: .failure(code: "forbidden", status: 403, retryAfter: nil))
-        try f.answer(.token)
+        let retry = try f.answer(.token)
+        XCTAssertNotEqual(retry.key, pending.key)
+        XCTAssertEqual(f.record?.acknowledged?.version, 2)
         wait(for: [done], timeout: 2)
     }
 
-    func testGuestWriteCannotBypassEvidenceDuringAStandardPoolFloor() throws {
+    func testGuestWriteCannotBypassEvidenceDuringAStatePoolFloor() throws {
         let f = try RecoveryFixture()
         try f.register()
         let topic = mobileID()
         var version: HightouchPushConsentVersion?
         f.engine.submit(.init(operation: .guestRead, pkid: nil, topicId: topic, status: nil,
                               version: nil, jwt: nil)) { if case .loaded(let value) = $0 { version = value.version } }
-        try f.answer(.guestRead, with: .success(.init(outcome: "unchanged", warning: nil, snapshot: nil, receipt: nil, data: [
-            "topicId": topic, "consentStatus": "subscribed", "source": "default",
-            "guestPaused": false, "consentVersion": "v1"
-        ])))
+        try f.answer(.guestRead)
         let choice = ConsentRequest(operation: .guestWrite, pkid: nil, topicId: topic, status: .unsubscribed,
                                     version: try XCTUnwrap(version), jwt: nil)
         f.engine.observe("bbbb", fromOS: true)
         let token = try f.server.take(.token)
         _ = try f.server.apply(token)
         token.reply(.ambiguous)
+        f.advance(2)
+        let probe = try f.answer(.state, with: .failure(code: "rate_limited", status: 429, retryAfter: 60))
+        XCTAssertEqual(probe.fields["requestId"] as? String, token.key)
+        XCTAssertEqual(f.record?.floors[.state], f.inputs.now.addingTimeInterval(60))
         let deferred = expectation(description: "wait for proof of rotation")
         f.engine.submit(choice) {
             XCTAssertEqual($0, .deferred("evidence_pending"))
@@ -72,11 +78,50 @@ final class MobileLifecycleGate_Tests: XCTestCase {
         }
         wait(for: [deferred], timeout: 2)
         XCTAssertFalse(f.inFlight)
-        f.advance(2)
-        try f.answer(.state)
-        f.engine.submit(choice) { XCTAssertEqual($0, .rejected("forbidden")) }
-        let write = try f.answer(.guestWrite, with: .failure(code: "forbidden", status: 403, retryAfter: nil))
-        XCTAssertEqual(write.fields["expectedConsentVersion"] as? String, "v1")
+        f.advance(60)
+        let retry = try f.answer(.state)
+        XCTAssertEqual(retry.fields["requestId"] as? String, token.key)
+        XCTAssertEqual(f.record?.acknowledged?.version, 2)
+        var saved: HightouchPushSubscription?
+        f.engine.submit(choice) { if case .saved(let value) = $0 { saved = value } }
+        let write = try f.answer(.guestWrite)
+        XCTAssertEqual(write.fields["expectedConsentVersion"] as? String, version?.value)
+        XCTAssertEqual(saved?.status, .unsubscribed)
+    }
+
+    func testIntentRateLimitDoesNotDelayLogout() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        f.engine.identify("B")
+        try f.answer(.intent, with: .failure(code: "rate_limited", status: 429, retryAfter: 60))
+        XCTAssertEqual(f.record?.floors, [.hold: f.inputs.now.addingTimeInterval(60)])
+        XCTAssertFalse(f.inFlight)
+        f.engine.logout()
+        try f.answer(.logout)
+        XCTAssertNil(f.server.devices[id]?.user)
+        XCTAssertNotNil(f.record?.guestVersion)
+        f.advance(60)
+        XCTAssertFalse(f.inFlight)
+    }
+
+    func testVerificationBackoffAllowsTokenRotationBeforeLinkRetry() throws {
+        let f = try RecoveryFixture()
+        try f.register()
+        f.engine.identify("A", jwt: "test.payload.signature")
+        let intent = try f.answer(.intent)
+        try f.answer(.link, with: .failure(code: "verification_unavailable", status: 503, retryAfter: 60))
+        XCTAssertEqual(f.record?.floors, [.verification: f.inputs.now.addingTimeInterval(60)])
+        XCTAssertNil(f.record?.authBlock)
+        f.engine.observe("bbbb", fromOS: true)
+        try f.answer(.token)
+        f.advance(59)
+        XCTAssertFalse(f.inFlight)
+        f.advance(1)
+        let link = try f.answer(.link)
+        XCTAssertEqual(link.fields["intentRequestId"] as? String, intent.key)
+        XCTAssertEqual(link.jwt, "test.payload.signature")
+        XCTAssertEqual(f.record?.confirmed?.verified, true)
+        XCTAssertEqual(f.operations, [.register, .intent, .link, .token, .link])
     }
 
     func testSameClockTokenRotationNotifiesButLossOfProofDoesNot() throws {
@@ -109,22 +154,30 @@ final class MobileLifecycleGate_Tests: XCTestCase {
         XCTAssertEqual(confirmations, 1)
     }
 
-    func testUpgradeWithoutCachedTokenRetiresUsingConfirmedAddressAndOriginalAppID() throws {
+    func testSignedInRegistrationOwnsVersionZeroIntentWhileLinkIsAuthBlocked() throws {
         let f = try RecoveryFixture()
-        let id = UUID().uuidString
-        try id.write(to: f.directory.appendingPathComponent("device-id"), atomically: true, encoding: .utf8)
-        let cleanup = expectation(description: "one legacy retirement")
-        let original = f.environment.appId.uppercased()
-        f.host.appId = original
-        f.host.cleanup = { _, legacy in
-            XCTAssertEqual(legacy.appId, original)
-            XCTAssertEqual(legacy.deviceId, id)
-            XCTAssertEqual(legacy.token, "aaaa")
-            cleanup.fulfill()
-        }
-        try f.register()
-        wait(for: [cleanup], timeout: 2)
-        XCTAssertNil(f.record?.legacy?.token)
-        XCTAssertEqual(f.record?.legacy?.sent, true)
+        f.launch()
+        f.engine.identify("A")
+        let session = try XCTUnwrap(f.record?.session?.id)
+        f.engine.observe("aaaa", fromOS: true)
+        let registration = try f.answer(.register)
+        XCTAssertEqual(registration.fields["startLinkIntent"] as? Bool, true)
+        XCTAssertEqual(f.record?.snapshot?.linkState, "link_pending")
+        XCTAssertEqual(f.record?.snapshot?.linkVersion, 0)
+        XCTAssertEqual(f.record?.intent?.key, registration.key)
+        XCTAssertEqual(f.record?.intent?.sessionId, session)
+        XCTAssertNil(f.record?.guestVersion)
+        let blocked = try f.answer(.link, with: .failure(code: "jwt_missing", status: 401, retryAfter: nil))
+        XCTAssertEqual(blocked.fields["expectedLinkVersion"] as? Int, 0)
+        XCTAssertEqual(blocked.fields["intentRequestId"] as? String, registration.key)
+        f.engine.trigger(refreshAuth: false)
+        XCTAssertEqual(f.record?.authBlock, .missing)
+        XCTAssertFalse(f.inFlight)
+        f.engine.setJWT("new.payload.signature", userId: "A")
+        let linked = try f.answer(.link)
+        XCTAssertEqual(linked.fields["intentRequestId"] as? String, registration.key)
+        XCTAssertEqual(f.record?.confirmed?.key, linked.key)
+        XCTAssertEqual(f.record?.confirmed?.verified, true)
+        XCTAssertEqual(f.operations, [.register, .link, .link])
     }
 }

@@ -3,210 +3,149 @@ import Foundation
 extension MobileSyncEngine {
     var scheduler: MobileScheduler {
         let now = runtime.now()
-        return MobileScheduler(now: now, launch: runtime.launch, gate: host.gate(),
-                               metadata: runtime.metadata(), interval: host.interval, parked: parked,
-                               configurationBlocked: configurationBlock.map { $0 > now } ?? false)
+        return MobileScheduler(now: now, launch: runtime.launch, gate: host.gate(), metadata: runtime.metadata(),
+                               interval: host.interval, parked: parked, configurationBlocked: (configurationBlock ?? .distantPast) > now,
+                               retryKey: retryKey)
     }
 
     func drive() {
-        guard initialized, unavailable == nil, flight == nil, var r = record else { return }
-        if let deadline = configurationBlock, deadline <= runtime.now() { configurationBlock = nil }
+        guard initialized, unavailable == nil, flight == nil, let r = record else { return }
         let plan = scheduler
-        if plan.gate.enabled, var legacy = r.legacy, !legacy.sent, r.state == .confirmed || r.wipe != nil {
-            if legacy.token == nil, let token = r.observed, token.hash == r.acknowledged?.hash {
-                legacy.token = token.value
-            }
-            legacy.sent = true
-            r.legacy = .init(deviceId: legacy.deviceId, token: nil, sent: true)
-            record = r
-            guard persist() else { return }
-            DispatchQueue.main.async { [host, legacy, environment = r.environment] in
-                host.cleanup(environment, legacy)
-            }
-        }
-        if plan.gate.open && !r.retired && r.wipe == nil && !requestedToken &&
-            (r.snapshot.map { $0.providerStatus != "active" } == true ||
-             (r.observed?.launch != runtime.launch && (r.observed == nil || r.observed?.hash != r.acknowledged?.hash))) {
+        if plan.gate.open, !r.retired, !r.wipe, !requestedToken,
+           r.snapshot.map({ $0.providerStatus != "active" }) == true ||
+           (r.observed?.launch != runtime.launch && (r.observed == nil || r.observed?.hash != r.acknowledged?.hash)) {
             requestedToken = true
-            DispatchQueue.main.async { [weak self, host, epoch, generation = r.generation] in
+            DispatchQueue.main.async { [weak self, host, epoch] in
                 guard let view = self?.view, view.epoch == epoch, view.unavailable == nil,
-                      let live = view.record, live.generation == generation, !live.retired,
-                      live.wipe == nil, host.gate().open else { return }
+                      let live = view.record, live.generation == r.generation, !live.retired,
+                      !live.wipe, host.gate().open else { return }
                 host.requestToken()
             }
         }
-        let next = plan.next(r)
-        // Resolve evidence before another write can alter the snapshot.
-        if !next.isProbe && r.wipe == nil && r.logout == nil && !pendingConsent.isEmpty {
-            return driveConsent()
-        }
-        switch next {
+        let action = plan.next(r)
+        if action != .probe && !r.wipe && !r.unlinking && !pendingConsent.isEmpty { return driveConsent() }
+        switch action {
         case .idle:
             if authRequest == nil { settle(.deferred("pending")) }
             scheduleTimer()
-        case .finishLogout:
-            record?.logout = nil
-            record?.attempts[.logout] = nil
-            if persist() { drive() }
-        case .finishWipe:
-            finishWipe(.confirmed)
-        case .probe(let op):
-            var fields: [String: Any] = ["deviceId": r.deviceId]
-            if let op { fields["requestId"] = r.attempts[op]?.key }
-            guard let request = try? MobileRequest(operation: .state, fields: fields) else {
-                return storageUnavailable()
-            }
-            transmit(request, jwt: nil, action: next) { [weak self] response in
-                self?.receive(response, operation: op, probe: true, jwt: nil)
-            }
-        case .write(.link):
-            prepareLink()
-        case .write(let operation):
-            write(operation, jwt: nil)
+        case .finishWipe: finishWipe(.confirmed)
+        case .probe: write(.state, jwt: nil)
+        case .write(.link): prepareLink()
+        case .write(let op): write(op, jwt: nil)
         }
     }
 
-    func write(_ operation: MobileOperation, jwt: String?) {
-        guard var r = record else { return }
+    func write(_ op: MobileOperation, jwt: String?) {
+        guard let r = record else { return }
         let plan = scheduler
-        guard plan.next(r) == .write(operation) else { return drive() }
+        guard plan.next(r) == (op == .state ? .probe : .write(op)) else { return drive() }
+        let request: MobileRequest
         do {
-            let attempt = try plan.attempt(operation, r)
-            r.attempts[operation] = attempt
-            if operation == .intent { r.outstandingIntents[attempt.key] = attempt.expectedVersion }
-            if operation == .register { r.lastRegistrationSend = attempt.lastSent }
-            record = r
-            guard persist() else { return }
-            transmit(attempt.request, jwt: jwt, action: .write(operation)) { [weak self] response in
-                self?.receive(response, operation: operation, probe: false, jwt: jwt)
+            if op == .state {
+                var fields: [String: Any] = ["deviceId": r.deviceId]
+                fields["requestId"] = r.inFlight?.key
+                request = try MobileRequest(operation: .state, fields: fields)
+            } else {
+                let (wire, write) = try plan.request(op, r)
+                request = wire
+                record?.inFlight = write
+                retryKey = nil
+                if op == .register { record?.registrationSent = plan.now }
+                guard persist() else { return }
             }
         } catch {
-            block(operation, code: "invalid_request")
-            if persist() { drive() }
+            block(op, "invalid_request")
+            if persist() { scheduleTimer() }
+            return
+        }
+        let retry = request.key != nil && request.key == r.inFlight?.key
+        transmit(request, jwt: jwt) { [weak self] response in
+            self?.receive(response, op: op, jwt: jwt, retry: retry)
         }
     }
 
-    /// Reserve the slot on the writer, then hand off to the transport. A queued
-    /// send invalidated by a newer input is treated like a cancelled send.
-    func transmit(_ request: MobileRequest, jwt: String?, action: MobileScheduler.Action?,
-                  completion: @escaping (MobileResponse) -> Void) {
-        guard let credential, let r = record else { return storageUnavailable() }
+    // Reserve, check and start on the writer. URLSession does all I/O
+    // asynchronously. A cancelled task can still commit but cannot call back
+    // into the next session: only the owner of this slot may finish it.
+    func transmit(_ request: MobileRequest, jwt: String?, completion: @escaping (MobileResponse) -> Void) {
+        guard let credential, let r = record, verifyCredential() else { return }
+        let gate = host.gate()
+        if flightConsent != nil {
+            if let rejection = consentRejection(request, gate: gate) {
+                flightConsent = nil
+                completion(rejection)
+                return
+            }
+        } else if !gate.enabled || (!gate.collection && !r.wipe && !r.unlinking && r.stateProbe != .unsubscribe) {
+            return drive()
+        }
         let id = mobileID()
         flight = id
-        let revision = r.revision
-        let observed = r.observed?.hash
-        let generation = r.generation
-        let environment = r.environment
-        let safety = r.logout != nil || r.wipe != nil || (action == .probe(nil) && r.stateProbe == .unsubscribe)
-        let ordinary = action != nil && !safety
-        DispatchQueue.global().async { [weak self] in
-            guard let self else { return }
-            let allowed = self.queue.sync { () -> Bool in
-                guard self.flight == id, let live = self.record, self.verifyCredential() else { return false }
-                let gate = self.host.gate()
-                if action == nil, let rejection = self.consentRejection(request, gate: gate) {
-                    self.flight = nil
-                    self.flightConsent = nil
-                    completion(rejection)
-                    return false
-                }
-                guard live.generation == generation, live.environment.key == environment.key,
-                      gate.enabled, (!ordinary || (gate.open && live.revision == revision && live.observed?.hash == observed)) else {
-                    self.flight = nil
-                    self.flightConsent = nil
-                    if action == nil { completion(.failure(code: "superseded", status: 400, retryAfter: nil)) }
-                    self.drive()
-                    return false
-                }
-                return true
-            }
-            guard allowed else { return }
-            let task = self.runtime.client.send(request, environment: environment, credential: credential, jwt: jwt) {
-                [weak self] response in
-                guard let self else { return }
-                self.queue.async {
-                    guard self.flight == id, self.record?.generation == generation else { return }
-                    self.flight = nil
-                    self.task = nil
-                    self.flightConsent = nil
-                    completion(response)
-                }
-            }
-            self.queue.async {
-                if self.flight == id { self.task = task }
-                else { DispatchQueue.global().async { task.cancel() } }
+        task = runtime.client.send(request, environment: r.environment, credential: credential, jwt: jwt) { [weak self] result in
+            self?.queue.async { [weak self] in
+                guard let self, self.flight == id else { return }
+                self.flight = nil
+                self.task = nil
+                self.flightConsent = nil
+                completion(result)
             }
         }
     }
 
-    func receive(_ response: MobileResponse, operation: MobileOperation?, probe: Bool, jwt: String?) {
-        guard let r = record else { return }
-        let actual: MobileOperation = probe ? .state : (operation ?? .state)
-        let attempt = operation.flatMap { r.attempts[$0] }
+    private func receive(_ response: MobileResponse, op: MobileOperation, jwt: String?, retry: Bool) {
+        guard let before = record else { return }
         switch response {
         case .ambiguous:
-            backoff(actual)
-            if probe { countFailedProbe(attempt, code: "probe_failed") }
-        case .failure(let code, let status, let retryAfter):
-            handleError(code, status: status, after: retryAfter, op: actual, attempt: attempt, jwt: jwt)
+            // Only DELETE can recover a revocation receipt. All other writes
+            // leave their evidence intact for the next state read.
+            backoff(op == .wipe ? .wipe : .state)
+        case .failure(let code, let status, let after):
+            handleError(code, status: status, after: after, op: op, jwt: jwt, retry: retry)
         case .success(let envelope):
-            if actual == .wipe { return finishWipe(.confirmed) }
-            guard let snapshot = envelope.snapshot, snapshot.deviceId == r.deviceId else {
-                backoff(actual)
+            if op == .wipe { return finishWipe(.confirmed) }
+            guard let snapshot = envelope.snapshot, snapshot.deviceId == before.deviceId,
+                  snapshot.stateSeq >= (before.snapshot?.stateSeq ?? 0) else {
+                backoff(.state)
                 if persist() { scheduleTimer() }
                 return
             }
-            record?.applySnapshot(snapshot)
-            if probe {
-                record?.stateProbe = nil
-                record?.logout?.probe = false
-                if r.stateProbe == .ordinary && blockedProbe && r.snapshot != record?.snapshot {
-                    for key in r.blocked.keys { record?.conflicts[key] = nil }
-                    record?.blocked.removeAll()
+            retries[op] = nil
+            var current = before
+            current.accept(snapshot, receipt: envelope.receipt, now: runtime.now())
+            current.stateProbe = nil
+            current.inFlight = nil
+            if before.stateProbe == .ordinary && before.snapshot != current.snapshot {
+                current.failures.removeAll()
+            }
+            if let write = before.inFlight {
+                let unmatched = op == .state && envelope.receipt != write.key &&
+                    snapshot.linkVersion == before.snapshot?.linkVersion
+                // The read may have beaten a hold. On a guest snapshot only a
+                // matching no-op cancellation receipt fences a late hold.
+                if unmatched && (write.operation == .intent || write.operation == .logout ||
+                    (write.operation == .link && current.intent != nil && current.authBlock == nil)) {
+                    current.inFlight = write
+                    retryKey = write.key
+                } else if op != .state || envelope.receipt == write.key {
+                    current.failures[write.operation] = nil
                 }
             }
-            if let attempt {
-                resolve(attempt, envelope: envelope, probe: probe)
+            record = current
+            guard persist() else { return }
+            if let link = current.confirmed, link.key != before.confirmed?.key, let session = current.session {
+                let warning = envelope.warning.flatMap(HightouchPushJWTError.init(rawValue:))
+                if let warning { notifyAuth(session.userId, warning, .link, .acceptedWithWarning) }
+                settle(.linked(verified: link.verified, warning: warning))
+            } else if before.inFlight?.operation == .link, let error = current.authBlock {
+                rejectLink(error)
             }
-        }
-        guard unavailable == nil, persist() else { return }
-        if operation == .link, case .success(let envelope) = response,
-           let link = record?.confirmed, link.key == attempt?.key, let session = record?.session {
-            let warning = envelope.warning.flatMap(HightouchPushJWTError.init(rawValue:))
-            if let warning { notifyAuth(session.userId, warning, .link, .acceptedWithWarning) }
-            settle(.linked(verified: link.verified, warning: warning))
-        }
-        if (record?.acknowledged != nil && r.acknowledged != record?.acknowledged) ||
-            (record?.link != nil && r.link?.key != record?.link?.key) {
-            DispatchQueue.main.async { [host] in host.identityChanged() }
-        }
-        drive()
-    }
-
-    private func resolve(_ attempt: MobileAttempt, envelope: MobileEnvelope, probe: Bool) {
-        guard let current = record, let snapshot = current.snapshot else { return }
-        let operation = attempt.operation
-        if probe && attempt.phase == .conflict && operation != .register {
-            record?.attempts[operation] = nil
-            return
-        }
-        switch AttemptResolver.resolve(attempt, snapshot: snapshot, receipt: envelope.receipt) {
-        case .complete:
-            retries[operation] = nil
-            record?.completeAttempt(attempt, now: runtime.now(), receipt: envelope.receipt)
-        case .replay:
-            record?.attempts[operation]?.phase = .ready
-            if let rejected = attempt.rejected, attempt.sessionId == current.session?.id {
-                record?.attempts[operation]?.rejected = nil
-                rejectLink(rejected, key: attempt.key)
-            } else if !probe {
-                record?.attempts[operation]?.phase = .uncertain
-                backoff(operation)
+            if (current.acknowledged != nil && current.acknowledged != before.acknowledged) ||
+                (current.confirmed != nil && current.confirmed?.key != before.confirmed?.key) {
+                DispatchQueue.main.async { [host] in host.identityChanged() }
             }
-        case .replace:
-            record?.attempts[operation] = nil
-            if operation == .link { record?.intent = nil }
+            return drive()
         }
+        if unavailable == nil && persist() { drive() }
     }
 
     func scheduleTimer() {
@@ -218,9 +157,8 @@ extension MobileSyncEngine {
         let id = mobileID()
         timer = id
         runtime.delay(date.timeIntervalSince(now)) { [weak self] in
-            guard let self else { return }
-            self.queue.async {
-                guard self.timer == id else { return }
+            self?.queue.async { [weak self] in
+                guard let self, self.timer == id else { return }
                 self.timer = nil
                 self.drive()
             }
@@ -230,7 +168,7 @@ extension MobileSyncEngine {
     func backoff(_ op: MobileOperation, after: TimeInterval? = nil, pool: MobilePool? = nil) {
         retries[op, default: 0] += 1
         let count = retries[op] ?? 1
-        let safety = record?.logout != nil || record?.wipe != nil
+        let safety = record?.unlinking == true || record?.wipe == true
         let delay = RetryPolicy.delay(count, safety: safety, jitter: runtime.jitter(), retryAfter: after)
         let bucket = pool ?? .pool(op)
         let floor = max(record?.floors[bucket] ?? .distantPast, runtime.now().addingTimeInterval(delay))

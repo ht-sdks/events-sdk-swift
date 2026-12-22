@@ -115,33 +115,42 @@ final class InstallationStore_Tests: XCTestCase {
         }
     }
     #else
-    func testPrivateFileStoreAcrossLaunchesAndUnreadableItems() throws {
-        let manager = FileManager.default
-        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? manager.removeItem(at: root) }
-        let store = FileInstallationStore(directory: root)
-        try checkStore(store)
+    func testUnsupportedPlatformHasNoFileFallback() throws {
+        let store = DefaultInstallationStore()
         let credential = try InstallationCredential.mint()
-        try store.add(credential, for: key)
-        XCTAssertEqual(try FileInstallationStore(directory: root).read(key), credential)
-        let file = root.appendingPathComponent("\(key).json")
-        func mode(_ url: URL) throws -> Int? {
-            try manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
-        }
-        XCTAssertEqual(try mode(root), 0o700)
-        XCTAssertEqual(try mode(file), 0o600)
-        XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path).count, 2)
-        XCTAssertThrowsError(try store.read("../other"))
-        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
         XCTAssertThrowsError(try store.read(key))
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        try Data("not a credential".utf8).write(to: file)
-        XCTAssertThrowsError(try store.read(key)) {
-            XCTAssertEqual($0 as? InstallationStoreError, .corrupt)
-        }
-        try manager.removeItem(at: file)
-        try manager.createSymbolicLink(at: file, withDestinationURL: root.appendingPathComponent("missing"))
-        XCTAssertThrowsError(try store.read(key))
+        XCTAssertThrowsError(try store.add(credential, for: key))
+        XCTAssertThrowsError(try store.update(credential, for: key))
+        XCTAssertThrowsError(try store.delete(key))
     }
     #endif
+}
+
+final class InMemoryInstallationStore: InstallationStoring {
+    private var items: [String: InstallationCredential] = [:]
+    private let lock = NSLock()
+
+    func read(_ key: String) throws -> InstallationCredential? {
+        lock.withLock { items[key] }
+    }
+
+    func add(_ credential: InstallationCredential, for key: String) throws {
+        try lock.withLock {
+            guard items[key] == nil else { throw InstallationStoreError.duplicate }
+            items[key] = credential
+        }
+    }
+
+    func update(_ credential: InstallationCredential, for key: String) throws {
+        try lock.withLock {
+            guard items[key] != nil else { throw InstallationStoreError.notFound }
+            items[key] = credential
+        }
+    }
+
+    func delete(_ key: String) throws {
+        try lock.withLock {
+            guard items.removeValue(forKey: key) != nil else { throw InstallationStoreError.notFound }
+        }
+    }
 }

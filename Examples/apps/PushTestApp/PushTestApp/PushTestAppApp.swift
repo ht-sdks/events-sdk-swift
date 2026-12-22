@@ -35,10 +35,16 @@ final class TestSession: ObservableObject {
     private let silentPushHandler = SilentPushHandler()
     private let messagesHandler = MessagesHandler()
     private var login: Task<Void, Never>?
+    private var analytics: Analytics?
+    @Published var analyticsEnabled = true {
+        didSet { analytics?.enabled = analyticsEnabled }
+    }
     @Published private(set) var config: PushTestAppConfig?
     @Published private(set) var identifyResult = ""
     @Published private(set) var identifying = false
     @Published var apnsStatus = "Waiting for OS callback"
+    // QA: allow explicit sign-in before the first registration, even if the SDK asks iOS early.
+    private var holdAPNs = ProcessInfo.processInfo.environment["PUSH_TEST_MANUAL_APNS"] == "1"
 
     func initialize(_ settings: PushTestAppConfig) {
         guard settings.validationError == nil else { return }
@@ -64,18 +70,37 @@ final class TestSession: ObservableObject {
         if !settings.apiHost.isEmpty {
             analyticsConfig.apiHost(settings.apiHost)
         }
-        HightouchPush.initialize(configuration: analyticsConfig, config: pushConfig)
+        let client = Analytics(configuration: analyticsConfig)
+        if !analyticsEnabled { client.enabled = false }
+        analytics = client
+        HightouchPush.initialize(analytics: client, config: pushConfig)
         config = settings
-        // Use the SDK's restored session, never carry an old environment's user into a new one.
-        if let pkid = HightouchPush.userId, HightouchPush.isDataCollectionEnabled {
+        // Only resume a Mobile session. Never infer sign-in from legacy Analytics.
+        if !settings.region.isEmpty, let pkid = HightouchPush.userId, HightouchPush.isDataCollectionEnabled {
             identify(pkid, restoring: true)
         }
 
+        apnsStatus = holdAPNs ? "Waiting for manual APNs request" : "Waiting for OS callback"
         UNUserNotificationCenter.current().requestAuthorization(
             options: [.alert, .badge, .sound]
-        ) { _, _ in
-            DispatchQueue.main.async { UIApplication.shared.registerForRemoteNotifications() }
+        ) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.holdAPNs else { return }
+                self.requestAPNs()
+            }
         }
+    }
+
+    func requestAPNs() {
+        holdAPNs = false
+        apnsStatus = "Waiting for OS callback"
+        UIApplication.shared.registerForRemoteNotifications()
+    }
+
+    func receivedAPNs(_ token: Data) {
+        guard config != nil, !holdAPNs else { return }
+        HightouchPush.register(token: token)
+        apnsStatus = "Received OS callback"
     }
 
     func identify(_ userId: String, restoring: Bool = false) {
@@ -99,7 +124,12 @@ final class TestSession: ObservableObject {
                 }
                 let result = await HightouchPush.identify(userId: pkid, jwt: token?.jwt)
                 guard !Task.isCancelled else { return }
-                identifyResult = String(describing: result)
+                switch result {
+                case .reusedLink:
+                    identifyResult = "reusedLink: existing link retained. No new JWT verified."
+                default:
+                    identifyResult = String(describing: result)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 identifyResult = "Test token request failed. Check the JWT host, TLS and user ID."
@@ -134,9 +164,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
-        guard session.config != nil else { return }
-        HightouchPush.register(token: deviceToken)
-        session.apnsStatus = "Received OS callback"
+        session.receivedAPNs(deviceToken)
     }
 
     func application(

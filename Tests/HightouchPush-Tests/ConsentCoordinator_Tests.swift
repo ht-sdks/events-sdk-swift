@@ -34,12 +34,12 @@ final class ConsentCoordinator_Tests: XCTestCase {
         .success(MobileEnvelope(outcome: outcome, warning: warning, snapshot: nil, receipt: nil, data: data))
     }
 
-    private func preference(_ version: String, guestPaused: Bool? = nil, applied: Bool = false) -> MobileResponse {
-        var data: [String: Any] = ["topicId": topic, "consentVersion": version,
-                                   "consentStatus": applied ? "subscribed" : "unsubscribed",
-                                   "source": applied ? "explicit" : "default"]
-        data["guestPaused"] = guestPaused
-        return success(applied ? "applied" : "unchanged", data)
+    private func preference(_ version: String, status: HightouchPushSubscriptionStatus = .unsubscribed,
+                            source: HightouchPushSubscription.Source = .default) -> MobileResponse {
+        success("unchanged", [
+            "topicId": topic, "consentVersion": version, "consentStatus": status.rawValue,
+            "source": source.rawValue
+        ])
     }
 
     /// Without scripted responses even one attempted send fails the test.
@@ -63,17 +63,20 @@ final class ConsentCoordinator_Tests: XCTestCase {
               case .loaded(let second) = run(read(), preference("second")) else { return XCTFail() }
         XCTAssertEqual(first.topicId, topic)
         XCTAssertEqual(first.source, .default)
-        XCTAssertNil(first.guestPaused)
         XCTAssertEqual(sent[0].bodyFields as? [String: String], ["profileId": "A", "topicId": topic])
-        guard case .saved(let saved) = run(write(first.version), preference("after")) else { return XCTFail() }
+        let copy = first.version
+        guard case .saved(let saved) = run(write(copy), preference("after")) else { return XCTFail() }
         XCTAssertEqual(sent[2].bodyFields as? [String: String], [
             "profileId": "A", "topicId": topic, "expectedConsentVersion": "first", "consentStatus": "unsubscribed"
         ])
         XCTAssertEqual(run(write(first.version)), .needsVersion(.alreadyUsed))
-        XCTAssertEqual(run(write(second.version)), .needsVersion(.invalidated))
+        let stale = MobileResponse.failure(code: "stale_consent", status: 409, retryAfter: nil)
+        XCTAssertEqual(run(write(second.version), stale), .staleConsent)
+        XCTAssertEqual(sent.last?.bodyFields["expectedConsentVersion"] as? String, "second")
+        XCTAssertEqual(run(write(second.version)), .needsVersion(.alreadyUsed))
         XCTAssertEqual(run(write(saved.version), success("accepted", [:])), .savedUnverified(warning: nil))
         XCTAssertEqual(sent.last?.bodyFields["expectedConsentVersion"] as? String, "after")
-        XCTAssertEqual(tokens, Array(repeating: "a.b.c", count: 4))
+        XCTAssertEqual(tokens, Array(repeating: "a.b.c", count: 5))
     }
 
     func testIntentOnlyAndUnverifiedWarningAreCompleteWithoutAFullRead() {
@@ -104,35 +107,42 @@ final class ConsentCoordinator_Tests: XCTestCase {
 
     func testExternalVersionsAreProfileOnlyAndBoundOnFirstUse() {
         let version = HightouchPushConsentVersion(external: "imported")
+        let copy = version
+        XCTAssertEqual(run(write(.init(external: ""))), .needsVersion(.missing))
         XCTAssertEqual(run(guest(version), in: context(session: nil, link: 1)), .needsVersion(.mismatched))
         XCTAssertEqual(run(write(version), .failure(code: "jwt_missing", status: 401, retryAfter: nil)),
                        .authenticationFailed(.missing))
         XCTAssertEqual(run(write(version, pkid: "B")), .needsVersion(.mismatched))
         XCTAssertEqual(run(write(version, topicId: device)), .needsVersion(.mismatched))
         XCTAssertEqual(run(write(version), success("accepted", [:])), .savedUnverified(warning: nil))
-        XCTAssertEqual(run(write(.init(external: "imported"))), .needsVersion(.alreadyUsed))
+        XCTAssertEqual(run(write(copy)), .needsVersion(.alreadyUsed))
         XCTAssertFalse(String(describing: version).contains("imported"))
     }
 
-    func testGuestEligibilityLinkVersionAndPerTopicPause() {
+    func testGuestChoiceMatchingDefaultStillWritesExplicitConsentWithDisplayedVersion() {
         let scope = context(session: nil, link: 0)
         XCTAssertEqual(run(guest(), in: context(session: nil)), .notGuest)
         XCTAssertEqual(run(guest(), in: context(link: 0)), .notGuest)
-        guard case .loaded(let initial) = run(guest(), in: scope, preference("old", guestPaused: true)) else {
+        guard case .loaded(let initial) = run(guest(), in: scope, preference("old", status: .subscribed)) else {
             return XCTFail()
         }
-        XCTAssertEqual(initial.guestPaused, true)
+        XCTAssertEqual(initial.status, .subscribed)
+        XCTAssertEqual(initial.source, .default)
         let update = guest(initial.version)
         XCTAssertEqual(run(update, in: context(session: nil, link: 2)), .needsVersion(.mismatched))
-        guard case .saved(let saved) = run(update, in: scope, preference("new", guestPaused: false, applied: true))
+        guard case .saved(let saved) = run(update, in: scope, preference("new", status: .subscribed, source: .explicit))
         else { return XCTFail() }
         XCTAssertEqual(saved.status, .subscribed)
         XCTAssertEqual(saved.source, .explicit)
-        XCTAssertEqual(saved.guestPaused, false)
+        XCTAssertEqual(sent.last?.bodyFields["consentStatus"] as? String, "subscribed")
+        XCTAssertEqual(sent.last?.bodyFields["expectedConsentVersion"] as? String, "old")
         XCTAssertEqual(sent.last?.bodyFields["deviceId"] as? String, device)
         XCTAssertEqual(sent.last?.bodyFields["expectedLinkVersion"] as? Int, 0)
+        XCTAssertEqual(run(update, in: scope), .needsVersion(.alreadyUsed))
         XCTAssertEqual(run(guest(saved.version), in: scope, .failure(code: "stale_link", status: 409, retryAfter: nil)),
                        .notGuest)
+        XCTAssertEqual(sent.last?.bodyFields["expectedConsentVersion"] as? String, "new")
+        XCTAssertEqual(run(guest(saved.version), in: scope), .needsVersion(.alreadyUsed))
         XCTAssertEqual(sent.map(\.operation), [.guestRead, .guestWrite, .guestWrite])
         XCTAssertTrue(tokens.allSatisfy { $0 == nil })
     }
@@ -145,7 +155,6 @@ final class ConsentCoordinator_Tests: XCTestCase {
             (403, "jwt_subject_mismatch", .authenticationFailed(.subjectMismatch)),
             (429, "rate_limited", .deferred("rate_limited")),
             (503, "verification_unavailable", .deferred("verification_unavailable")),
-            (503, "operation_paused", .deferred("operation_paused")),
             (503, "policy_unavailable", .deferred("policy_unavailable")),
             (403, "forbidden", .rejected("forbidden")),
             (422, "invalid_topic_channel", .rejected("invalid_topic_channel")),
@@ -175,7 +184,7 @@ final class ConsentCoordinator_Tests: XCTestCase {
 
     func testGuestAmbiguousRereadKeepsGuestScopeAndStopsAfterOneFailure() {
         let scope = context(session: nil, link: 3)
-        guard case .loaded(let initial) = run(guest(), in: scope, preference("old", guestPaused: false))
+        guard case .loaded(let initial) = run(guest(), in: scope, preference("old"))
         else { return XCTFail() }
         let update = guest(initial.version)
         XCTAssertEqual(run(update, in: scope, .ambiguous, .ambiguous), .indeterminate(current: nil))

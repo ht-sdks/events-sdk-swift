@@ -3,7 +3,7 @@ import Foundation
 /// Memory only. The engine calls all methods and receives all completions on its serial queue.
 /// Reset on session or installation changes, before allowing a new session to use the cache.
 final class JWTCache {
-    private struct Key: Hashable {
+    private struct Key: Equatable {
         let user: Data
         let session: String
 
@@ -50,9 +50,12 @@ final class JWTCache {
     private let queue: DispatchQueue
     private let timeout: TimeInterval
     private let now: () -> Date
-    private var tokens: [Key: Token] = [:]
-    private var pending: [Key: Request] = [:]
-    private var mismatches: [Key: Set<String>] = [:]
+    // The engine shares this cache only with consent for the active user.
+    // An unrelated profile gets its own short-lived cache.
+    private var owner: Key?
+    private var cached: Token?
+    private var pending: Request?
+    private var mismatches = Set<String>()
 
     init(queue: DispatchQueue, timeout: TimeInterval = 10, now: @escaping () -> Date = Date.init) {
         self.queue = queue
@@ -70,53 +73,58 @@ final class JWTCache {
     }
 
     func reset(keepingTokens: Bool = false) {
-        let requests = pending.values
-        pending.removeAll()
+        let request = pending
+        pending = nil
         if !keepingTokens {
-            tokens.removeAll()
+            owner = nil
+            cached = nil
             mismatches.removeAll()
         }
-        for request in requests { request.complete(nil) }
+        request?.complete(nil)
     }
 
     func current(userId: String, sessionId: String) -> String? {
-        tokens[Key(userId, sessionId)]?.jwt
+        owner == Key(userId, sessionId) ? cached?.jwt : nil
+    }
+
+    private func bind(_ userId: String, _ sessionId: String) {
+        let key = Key(userId, sessionId)
+        guard key != owner else { return }
+        reset()
+        owner = key
     }
 
     func set(_ jwt: String, userId: String, sessionId: String) {
-        let key = Key(userId, sessionId)
-        guard usable(jwt, for: key) else { return }
-        tokens[key] = Token(jwt)
-        pending.removeValue(forKey: key)?.complete(jwt)
+        bind(userId, sessionId)
+        guard usable(jwt) else { return }
+        let request = pending
+        pending = nil
+        cached = Token(jwt)
+        request?.complete(jwt)
     }
 
     func reject(_ jwt: String?, userId: String, sessionId: String, error: HightouchPushJWTError) {
-        guard let jwt, error != .verificationUnavailable else { return }
-        let key = Key(userId, sessionId)
+        guard let jwt, error != .verificationUnavailable, owner == Key(userId, sessionId) else { return }
         if error == .subjectMismatch {
-            mismatches[key, default: []].insert(mobileHash(Data(jwt.utf8)))
+            mismatches.insert(mobileHash(Data(jwt.utf8)))
         }
         // A newer setter or provider answer may have arrived while the request was in flight.
-        if tokens[key]?.jwt == jwt { tokens[key] = nil }
+        if cached?.jwt == jwt { cached = nil }
     }
 
-    private func usable(_ jwt: String, for key: Key) -> Bool {
-        Self.valid(jwt) && mismatches[key]?.contains(mobileHash(Data(jwt.utf8))) != true
+    private func usable(_ jwt: String) -> Bool {
+        Self.valid(jwt) && !mismatches.contains(mobileHash(Data(jwt.utf8)))
     }
 
     func token(userId: String, sessionId: String, explicit: String?, delegate: HightouchPushAuthDelegate?,
                reason: HightouchPushJWTRequestReason, completion: @escaping (String?) -> Void) {
-        let key = Key(userId, sessionId)
+        bind(userId, sessionId)
         if let explicit {
-            guard usable(explicit, for: key) else { return completion(nil) }
-            tokens[key] = Token(explicit)
-            if let request = pending.removeValue(forKey: key) {
-                request.complete(explicit)
-                return completion(explicit)
-            }
+            guard usable(explicit) else { return completion(nil) }
+            let waiting = pending != nil
+            set(explicit, userId: userId, sessionId: sessionId)
+            if waiting { return completion(explicit) }
         }
-
-        let cached = tokens[key]
         guard let delegate, #available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *) else {
             return completion(cached?.jwt)
         }
@@ -127,22 +135,22 @@ final class JWTCache {
             }
             requestReason = .expiring
         }
-        if let request = pending[key] {
+        if let request = pending {
             request.completions.append(completion)
             return
         }
 
         let request = Request()
         request.completions.append(completion)
-        pending[key] = request
+        pending = request
         let deliver: (String?) -> Void = { [weak self, weak request, queue] answer in
             queue.async { [weak self, weak request] in
-                guard let self, let request, self.pending[key] === request else { return }
-                self.pending[key] = nil
+                guard let self, let request, self.pending === request else { return }
+                self.pending = nil
                 request.cancel = nil
-                if let answer, self.usable(answer, for: key) { self.tokens[key] = Token(answer) }
+                if let answer, self.usable(answer) { self.cached = Token(answer) }
                 // On a failed proactive refresh, let the server decide about the original JWT.
-                request.complete(self.tokens[key]?.jwt)
+                request.complete(self.cached?.jwt)
             }
         }
         let task = Task.detached { [requestReason] in
@@ -152,9 +160,9 @@ final class JWTCache {
         // Host cancellation handlers may block. Neither the engine nor the timeout waits for them.
         request.cancel = { DispatchQueue.global().async { task.cancel() } }
         queue.asyncAfter(deadline: .now() + timeout) { [weak self, weak request] in
-            guard let self, let request, self.pending[key] === request else { return }
-            self.pending[key] = nil
-            request.complete(self.tokens[key]?.jwt)
+            guard let self, let request, self.pending === request else { return }
+            self.pending = nil
+            request.complete(self.cached?.jwt)
         }
     }
 }

@@ -10,7 +10,6 @@ struct MobileSnapshot: Codable, Equatable {
     let tokenVersion: Int
     let stateSeq: Int
     let providerStatus: String
-    let guestPaused: Bool
     let linkVerified: Bool
     var intentRequestId: String?
     var linkRequestId: String?
@@ -61,6 +60,7 @@ enum MobileResponse {
 
     // A code is meaningful only at its own HTTP status. In particular, a gateway failure
     // must never invalidate a credential. dependency_unavailable may follow a commit.
+    static let definitive503: Set<String> = ["policy_unavailable", "verification_unavailable"]
     private static let definitiveCodes: [Int: Set<String>] = [
         400: ["invalid_request", "parent_model_unmapped", "unsupported_region"],
         401: ["jwt_missing", "jwt_invalid", "jwt_expired", "installation_invalid"],
@@ -71,7 +71,7 @@ enum MobileResponse {
         413: ["payload_too_large"],
         415: ["unsupported_media_type"],
         422: ["unknown_topic", "invalid_topic_channel"],
-        503: ["operation_paused", "policy_unavailable", "verification_unavailable"]
+        503: definitive503
     ]
 
     private static func jsonObject(_ data: Data?) -> [String: Any]? {
@@ -136,16 +136,27 @@ private extension MobileEnvelope {
 
     static func validConsent(_ data: [String: Any], outcome: String, request: MobileRequest) -> Bool {
         if outcome == "accepted", request.operation == .profileWrite { return data.isEmpty }
-        guard let version = data["consentVersion"] as? String, !version.isEmpty else { return false }
         let fields = request.bodyFields
-        if request.operation == .profileRead, fields["intentOnly"] as? Bool == true { return outcome == "accepted" }
-        guard ["unchanged", "applied"].contains(outcome),
-              let topic = data["topicId"] as? String, topic == fields["topicId"] as? String,
-              let status = data["consentStatus"] as? String, ["subscribed", "unsubscribed"].contains(status),
-              let source = data["source"] as? String, ["default", "explicit"].contains(source) else { return false }
-        if request.operation == .guestRead || request.operation == .guestWrite {
-            guard let paused = data["guestPaused"], MobileRequest.isBoolean(paused) else { return false }
+        if request.operation == .profileRead, fields["intentOnly"] as? Bool == true {
+            return outcome == "accepted" && (data["consentVersion"] as? String)?.isEmpty == false
         }
-        return true
+        return ConsentPreference(data, outcome: outcome, topicId: fields["topicId"] as? String) != nil
+    }
+}
+
+struct ConsentPreference {
+    let status: HightouchPushSubscriptionStatus
+    let source: HightouchPushSubscription.Source
+    let version: String
+
+    init?(_ data: [String: Any], outcome: String, topicId: String?) {
+        guard outcome == "unchanged" || outcome == "applied",
+              let topicId, data["topicId"] as? String == topicId,
+              let status = data["consentStatus"] as? String, let choice = HightouchPushSubscriptionStatus(rawValue: status),
+              let source = data["source"] as? String, let origin = HightouchPushSubscription.Source(rawValue: source),
+              let version = data["consentVersion"] as? String, !version.isEmpty else { return nil }
+        self.status = choice
+        self.source = origin
+        self.version = version
     }
 }

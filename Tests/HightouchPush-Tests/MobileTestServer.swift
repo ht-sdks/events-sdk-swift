@@ -68,7 +68,6 @@ final class MobileTestServer: MobileSending {
         let environment: MobileEnvironment
         let credential: InstallationCredential
         var token: String
-        var paused: Bool
         var user: String?
         var intent: String?
         var link: String?
@@ -78,11 +77,12 @@ final class MobileTestServer: MobileSending {
         var tokenVersion = 1
         var linkVersion = 0
         var cancelled = Set<String>()
+        var guestChoices = [String: (status: String, revision: Int)]()
 
         var snapshot: [String: Any] {
             var data: [String: Any] = [
                 "deviceId": credential.deviceId, "stateSeq": sequence, "tokenVersion": tokenVersion,
-                "linkVersion": linkVersion, "guestPaused": paused, "providerStatus": provider,
+                "linkVersion": linkVersion, "providerStatus": provider,
                 "linkState": link != nil ? "linked" : intent != nil ? "link_pending" : "guest",
                 "linkVerified": verified
             ]
@@ -92,7 +92,7 @@ final class MobileTestServer: MobileSending {
         }
     }
 
-    private var receipts = [String: (call: Call, result: String)]()
+    private var receipts = [String: [String: (call: Call, result: String)]]()
     private var claimed = Set<String>()
     var devices = [String: Device]()
     var expiredJWT: String?
@@ -110,7 +110,7 @@ final class MobileTestServer: MobileSending {
         let fields = call.fields
         let id = call.credential.deviceId
         let key = call.key ?? fields["requestId"] as? String
-        let receipt = key.flatMap { receipts[$0] }
+        let receipt = key.flatMap { receipts[id]?[$0] }
         func success(_ outcome: String, _ data: [String: Any]) throws -> MobileResponse {
             let bytes = try JSONSerialization.data(withJSONObject: [
                 "requestId": mobileID(), "outcome": outcome, "data": data
@@ -164,19 +164,48 @@ final class MobileTestServer: MobileSending {
             guard claimed.insert(id).inserted else {
                 return .failure(code: "device_occupied", status: 409, retryAfter: nil)
             }
-            devices[id] = Device(environment: call.environment, credential: call.credential,
-                                 token: try XCTUnwrap(fields["token"] as? String),
-                                 paused: fields["startPaused"] as? Bool == true)
+            let token = try XCTUnwrap(fields["token"] as? String)
+            // A reinstall takes ownership of the address, not the old session.
+            if let previous = devices.first(where: { $0.value.environment == call.environment && $0.value.token == token }) {
+                devices[previous.key] = nil
+            }
+            devices[id] = Device(environment: call.environment, credential: call.credential, token: token,
+                                 intent: fields["startLinkIntent"] as? Bool == true ? key : nil)
         }
         guard var device = devices[id], device.environment == call.environment, device.credential == call.credential else {
             return .failure(code: "installation_invalid", status: 401, retryAfter: nil)
         }
-        if call.op == .state { return try snapshot(device, "unchanged", receipt?.result) }
+        if call.op == .state {
+            return try snapshot(device, receipt?.result == "applied" ? "applied" : "unchanged", receipt?.result)
+        }
         if let receipt { return try snapshot(device, "duplicate", receipt.result) }
-        let writeID = try XCTUnwrap(key)
         let version = fields["expectedLinkVersion"] as? Int ??
             wire.value(forHTTPHeaderField: "X-Hightouch-Link-Version").flatMap(Int.init)
         if let version, version != device.linkVersion { return stale }
+        if call.op == .guestRead || call.op == .guestWrite {
+            guard device.intent == nil, device.link == nil else { return stale }
+            let topic = try XCTUnwrap(fields["topicId"] as? String)
+            // Model an opt-out topic. The opaque precondition belongs to this
+            // installation, guest session and topic, not just a revision number.
+            var choice = device.guestChoices[topic] ?? (status: "subscribed", revision: 0)
+            func consentVersion() -> String { "\(id):\(device.linkVersion):\(topic):\(choice.revision)" }
+            var outcome = "unchanged"
+            if call.op == .guestWrite {
+                guard fields["expectedConsentVersion"] as? String == consentVersion() else {
+                    return .failure(code: "stale_consent", status: 409, retryAfter: nil)
+                }
+                let status = try XCTUnwrap(fields["consentStatus"] as? String)
+                if choice.status != status { outcome = "applied" }
+                choice = (status, choice.revision + 1)
+                device.guestChoices[topic] = choice
+                devices[id] = device
+            }
+            return try success(outcome, [
+                "topicId": topic, "consentStatus": choice.status, "consentVersion": consentVersion(),
+                "source": choice.revision == 0 ? "default" : "explicit"
+            ])
+        }
+        let writeID = try XCTUnwrap(key)
         let cancel = wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent")
         var noop = false
         switch call.op {
@@ -187,6 +216,9 @@ final class MobileTestServer: MobileSending {
             }
             let token = try XCTUnwrap(fields["token"] as? String)
             if device.token != token {
+                guard !devices.values.contains(where: { $0.environment == call.environment && $0.token == token }) else {
+                    return .failure(code: "token_occupied", status: 409, retryAfter: nil)
+                }
                 device.tokenVersion += 1
                 device.token = token
                 device.provider = "active"
@@ -197,9 +229,9 @@ final class MobileTestServer: MobileSending {
             device.link = nil
             device.user = nil
             device.verified = false
-            device.paused = true
         case .link:
-            guard device.intent != nil, fields["intentRequestId"] as? String == device.intent else { return stale }
+            guard device.link == nil, let intent = device.intent,
+                  fields["intentRequestId"] as? String == intent else { return stale }
             device.link = writeID
             device.user = try XCTUnwrap(fields["userId"] as? String)
             device.verified = call.jwt != nil
@@ -213,10 +245,9 @@ final class MobileTestServer: MobileSending {
             device.intent = nil
             device.user = nil
             device.verified = false
-            if !noop { device.paused = true }
         case .wipe:
             devices[id] = nil
-            receipts[writeID] = (call, "applied")
+            receipts[id, default: [:]][writeID] = (call, "applied")
             return try success("applied", ["revoked": true])
         default:
             XCTFail("Unexpected operation \(call.op)")
@@ -224,11 +255,15 @@ final class MobileTestServer: MobileSending {
         }
         if !noop && call.op != .register {
             device.sequence += 1
-            if call.op != .token { device.linkVersion += 1 }
+            if call.op != .token {
+                device.linkVersion += 1
+                device.guestChoices.removeAll()
+                device.cancelled.removeAll()
+            }
         }
         devices[id] = device
         let result = noop ? "noop" : "applied"
-        receipts[writeID] = (call, result)
+        receipts[id, default: [:]][writeID] = (call, result)
         return try snapshot(device, noop ? "unchanged" : "applied", result)
     }
 }

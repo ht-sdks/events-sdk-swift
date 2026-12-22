@@ -57,12 +57,12 @@ final class ConsentCoordinator {
     }
 
     private var queues: [ConsentBinding: [Call]] = [:]
-    private var versions = ConsentVersions()
+    private var epoch = UUID()
 
     func invalidate() {
         let cancelled = queues.values
         queues.removeAll()
-        versions = ConsentVersions()
+        epoch = UUID()
         for queue in cancelled {
             for call in queue { call.completion(.superseded) }
         }
@@ -83,7 +83,7 @@ final class ConsentCoordinator {
         default:
             return completion(.rejected("invalid_request"))
         }
-        let binding = ConsentBinding(environmentKey: context.environmentKey, sessionId: context.sessionId,
+        let binding = ConsentBinding(epoch: epoch, environmentKey: context.environmentKey, sessionId: context.sessionId,
                                      generation: context.generation, subject: subject,
                                      topicId: request.topicId.lowercased())
         let call = Call(request, binding: binding, now: context.now, send: send, completion: completion)
@@ -105,8 +105,7 @@ final class ConsentCoordinator {
         } catch {
             return finish(call, .rejected("invalid_request"))
         }
-        if call.isWrite, let version = call.request.version,
-           let reason = versions.beginWrite(version, for: call.binding, now: call.now) {
+        if call.isWrite, let reason = call.request.version?.beginWrite(for: call.binding, now: call.now) {
             return finish(call, .needsVersion(reason))
         }
         send(request, for: call)
@@ -150,13 +149,12 @@ final class ConsentCoordinator {
         case .failure(let code, let status, _):
             if status == 0 { return finish(call, Self.localRejection(code)) }
             if code == "superseded" { return finish(call, .superseded) }
-            let paused = ["operation_paused", "policy_unavailable", "verification_unavailable"]
-            if status == 429 || (status == 503 && paused.contains(code)) {
+            if status == 429 || (status == 503 && MobileResponse.definitive503.contains(code)) {
                 return finish(call, .deferred(code))
             }
             if status >= 500 { return ambiguous(call) }
             if status == 409 && (code == "stale_consent" || code == "stale_link") {
-                if let version = call.request.version { versions.consume(version) }
+                call.request.version?.consume()
                 return finish(call, code == "stale_consent" ? .staleConsent : .notGuest)
             }
             if (status == 401 || status == 403), let error = HightouchPushJWTError(rawValue: code) {
@@ -166,10 +164,10 @@ final class ConsentCoordinator {
         case .ambiguous:
             ambiguous(call)
         case .success(let envelope):
-            if call.isWrite, let version = call.request.version { versions.consume(version) }
+            if call.isWrite { call.request.version?.consume() }
             if envelope.outcome == "accepted" {
                 if call.request.intentOnly, let value = envelope.data["consentVersion"] as? String, !value.isEmpty {
-                    return finish(call, .prepared(versions.issue(value, for: call.binding, now: call.now)))
+                    return finish(call, .prepared(.init(value, for: call.binding, now: call.now)))
                 }
                 if call.request.operation == .profileWrite && envelope.data.isEmpty {
                     let warning = envelope.warning.flatMap(HightouchPushJWTError.init(rawValue:))
@@ -184,29 +182,17 @@ final class ConsentCoordinator {
     }
 
     private func subscription(_ envelope: MobileEnvelope, for call: Call) -> HightouchPushSubscription? {
-        let data = envelope.data
-        guard envelope.outcome == "unchanged" || envelope.outcome == "applied",
-              let topicId = data["topicId"] as? String, topicId == call.binding.topicId,
-              let statusValue = data["consentStatus"] as? String,
-              let status = HightouchPushSubscriptionStatus(rawValue: statusValue),
-              let sourceValue = data["source"] as? String,
-              let source = HightouchPushSubscription.Source(rawValue: sourceValue),
-              let value = data["consentVersion"] as? String, !value.isEmpty else { return nil }
-        var paused: Bool?
-        if case .guest = call.binding.subject {
-            guard let flag = data["guestPaused"], MobileRequest.isBoolean(flag) else { return nil }
-            paused = flag as? Bool
-        }
-        let version = versions.issue(value, for: call.binding, now: call.now)
-        return HightouchPushSubscription(topicId: topicId, status: status, source: source,
-                                         guestPaused: paused, version: version)
+        let topicId = call.binding.topicId
+        guard let preference = ConsentPreference(envelope.data, outcome: envelope.outcome, topicId: topicId) else { return nil }
+        return HightouchPushSubscription(topicId: topicId, status: preference.status, source: preference.source,
+                                         version: .init(preference.version, for: call.binding, now: call.now))
     }
 
     private func ambiguous(_ call: Call) {
         guard call.isWrite, let version = call.request.version else {
             return finish(call, .deferred("ambiguous"))
         }
-        versions.consume(version)
+        version.consume()
         // Consent has no receipt. Ask for current state once, never repeat the PUT.
         call.rereading = true
         guard let read = try? call.build() else { return finish(call, .indeterminate(current: nil)) }

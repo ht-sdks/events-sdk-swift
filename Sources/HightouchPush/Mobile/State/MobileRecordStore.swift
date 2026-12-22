@@ -1,11 +1,5 @@
 import Foundation
 
-struct MobileIndex: Codable {
-    // Only one active environment. Advance this pointer *after* revocation.
-    var active: MobileEnvironment?
-    var migrated = false
-}
-
 /// Serialized by the owning engine. Stage protection and backup exclusion before
 /// rename so a crash cannot expose an unprotected replacement.
 struct MobileRecordStore {
@@ -33,14 +27,9 @@ struct MobileRecordStore {
         try directory().appendingPathComponent("mobile-\(key).json")
     }
 
-    private func load<T: Decodable>(_ key: String) throws -> T? {
-        let file = try path(key)
-        do { return try JSONDecoder().decode(T.self, from: Data(contentsOf: file)) }
-        catch CocoaError.fileReadNoSuchFile { return nil }
-    }
-
-    private func write<T: Encodable>(_ value: T, key: String) throws {
-        let file = try path(key)
+    // Replacing the pre-release index makes the cutover to one file atomic.
+    func save(_ value: MobileRecord) throws {
+        let file = try path("index")
         let stage = file.deletingLastPathComponent().appendingPathComponent(".mobile-\(mobileID())")
         let data = try JSONEncoder().encode(value)
         defer { try? FileManager.default.removeItem(at: stage) }
@@ -61,30 +50,49 @@ struct MobileRecordStore {
         try boundary(false)
         guard rename(stage.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         try boundary(true)
+        // The old keyed record may contain a provider token. Remove it only
+        // once the replacement is durable (also covers interrupted migration).
+        try? FileManager.default.removeItem(at: path(value.environment.key))
     }
 
-    func index() throws -> MobileIndex { try load("index") ?? MobileIndex() }
-    func save(_ index: MobileIndex) throws { try write(index, key: "index") }
-    func save(_ record: MobileRecord) throws { try write(record, key: record.environment.key) }
-    func load(_ environment: MobileEnvironment) throws -> MobileRecord? {
-        guard let record: MobileRecord = try load(environment.key) else { return nil }
-        guard record.environment == environment,
-              record.attempts.allSatisfy({ operation, attempt in
-                  attempt.operation == operation && attempt.request.key != nil && attempt.generation == record.generation
-              }) else { throw CocoaError(.fileReadCorruptFile) }
-        return record
-    }
-
-    func remove(_ environment: MobileEnvironment) throws {
-        do { try FileManager.default.removeItem(at: path(environment.key)) }
-        catch CocoaError.fileNoSuchFile { }
-    }
-
-    func legacyID() throws -> String? {
+    func load() throws -> MobileRecord? {
         do {
-            let url = try directory().appendingPathComponent("device-id")
-            let id = try String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            return UUID(uuidString: id) == nil ? nil : id
+            let data = try Data(contentsOf: path("index"))
+            return try JSONDecoder().decode(MobileRecord.self, from: data)
         } catch CocoaError.fileReadNoSuchFile { return nil }
+    }
+
+    /// Only malformed bytes enter recovery. A locked file or Keychain is not
+    /// permission to replace the installation or forget a pending deletion.
+    func restore(_ target: MobileEnvironment?, credentials: InstallationStoring) throws -> MobileRecord? {
+        do { return try load() }
+        catch is DecodingError, is MobileEnvironment.ValidationError {
+            struct Header: Decodable { var active: MobileEnvironment?; var environment: MobileEnvironment? }
+            let data = try Data(contentsOf: path("index"))
+            let header = try? JSONDecoder().decode(Header.self, from: data)
+            guard let env = header?.active ?? header?.environment ?? target,
+                  let credential = try credentials.read(env.key) else { return nil }
+            var guest = MobileRecord(environment: env, deviceId: credential.deviceId, generation: credential.generation)
+            // An old credential may already have registered. Decommissioning
+            // before the first read must still revoke it.
+            guest.registrationSent = Date()
+            guest.stateProbe = .recovery
+            var source = data
+            if header?.active != nil {
+                do { source = try Data(contentsOf: path(env.key)) }
+                catch CocoaError.fileReadNoSuchFile { return guest }
+            }
+            if let fields = try? JSONSerialization.jsonObject(with: source) as? [String: Any],
+               fields["wipe"] is [String: Any] || fields["wipe"] as? Bool == true ||
+                (fields["deletion"] as? [String: Any])?["pending"] != nil {
+                guest.beginWipe()
+            }
+            return guest
+        }
+    }
+
+    func remove() throws {
+        do { try FileManager.default.removeItem(at: path("index")) }
+        catch CocoaError.fileNoSuchFile { }
     }
 }

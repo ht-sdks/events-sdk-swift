@@ -18,7 +18,9 @@ final class MobileAuthFlow_Tests: XCTestCase {
         engine = MobileSyncEngine(runtime: runtime, host: host)
         engine.configure(environment, host: host)
         engine.observe("1122334455667788", fromOS: true)
-        try answer(.register)
+        let registration = try answer(.register)
+        XCTAssertNil(registration.fields["startLinkIntent"])
+        XCTAssertEqual(engine.view.record?.guestVersion, 0)
     }
 
     override func tearDownWithError() throws {
@@ -80,24 +82,29 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertNil(link.jwt)
     }
 
-    func testSwitchThenLogoutCancelsBothUnresolvedIntentKeys() throws {
+    func testSwitchCancelsUnresolvedIntentBeforeStartingAnother() throws {
         engine.identify("A")
         let first = try api.take(.intent)
         engine.identify("B")
-        try answer(.state)
-        let second = try api.take(.intent)
-        engine.logout()
-        try answer(.state)
-        let cancels = try [answer(.logout), answer(.logout)].map {
-            try $0.wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent")
+        let probe = try answer(.state)
+        XCTAssertEqual(probe.fields["requestId"] as? String, first.key)
+        let cancelA = try answer(.logout)
+        XCTAssertEqual(try cancelA.wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent"), first.key)
+        guard case .failure("stale_link", 409, _) = try api.apply(first) else {
+            return XCTFail("A could still attach after switching to B")
         }
-        XCTAssertEqual(Set(cancels), Set([first.key, second.key]))
-        for late in [first, second] {
-            guard case .failure("stale_link", 409, _) = try api.apply(late) else {
-                return XCTFail("A late request could still attach")
-            }
+        let second = try api.take(.intent)
+        XCTAssertNotEqual(second.key, first.key)
+        engine.logout()
+        let secondProbe = try answer(.state)
+        XCTAssertEqual(secondProbe.fields["requestId"] as? String, second.key)
+        let cancelB = try answer(.logout)
+        XCTAssertEqual(try cancelB.wire.value(forHTTPHeaderField: "X-Hightouch-Cancel-Intent"), second.key)
+        guard case .failure("stale_link", 409, _) = try api.apply(second) else {
+            return XCTFail("B could still attach after logout")
         }
         XCTAssertNotNil(engine.view.record?.guestVersion)
+        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
     }
 
     func testCredentialResetDuringSessionDoesNotSendOrReplayIdentity() throws {
@@ -112,7 +119,7 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertNil(engine.view.deviceId)
         engine.observe("1122334455667788", fromOS: true)
         let registration = try answer(.register)
-        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNil(registration.fields["startLinkIntent"])
         XCTAssertNotEqual(engine.view.deviceId, id)
         XCTAssertNotNil(engine.view.record?.guestVersion)
     }
@@ -129,7 +136,7 @@ final class MobileAuthFlow_Tests: XCTestCase {
         engine.observe("1122334455667788", fromOS: true)
         let registration = try answer(.register)
         XCTAssertNotEqual(registration.credential.deviceId, old)
-        XCTAssertNil(registration.fields["startPaused"])
+        XCTAssertNil(registration.fields["startLinkIntent"])
         XCTAssertNotNil(engine.view.record?.guestVersion)
     }
 
@@ -157,43 +164,55 @@ final class MobileAuthFlow_Tests: XCTestCase {
         try answer(.intent)
         let old = try api.take(.link)
         let oldAnswer = try api.apply(old)
-        let first = engine.view.record?.session?.id
+        let first = try XCTUnwrap(engine.view.record?.session?.id)
         engine.logout()
+        // The client still sees link_pending. Its versioned DELETE races
+        // the committed link, so it must reconcile the stale version.
+        let logout = try api.take(.logout)
         engine.identify("A")
         XCTAssertNotEqual(first, engine.view.record?.session?.id)
+        let stale = try api.apply(logout)
+        guard case .failure("stale_link", 409, _) = stale else { return XCTFail("Expected a stale logout") }
+        logout.reply(stale)
         try answer(.state)
-        try answer(.logout)
-        try answer(.intent)
+        XCTAssertNil(engine.view.record?.confirmed)
+        let next = try answer(.intent)
+        XCTAssertEqual(next.fields["expectedLinkVersion"] as? Int, 2)
         old.reply(oldAnswer)
         let current = try answer(.link)
         XCTAssertNil(current.jwt)
+        XCTAssertEqual(current.fields["intentRequestId"] as? String, next.key)
+        XCTAssertNotEqual(current.key, old.key)
         XCTAssertEqual(engine.view.record?.confirmed?.key, current.key)
         wait(for: [done], timeout: 3)
     }
 
-    func testSameUserReverifiesOnlyOnDistinctExplicitJWT() throws {
-        engine.identify("A")
+    func testReusingUnverifiedLinkNeverClaimsToVerifyANewJWT() throws {
+        func assertReused(_ token: String? = nil) throws {
+            let key = try XCTUnwrap(engine.view.record?.confirmed?.key)
+            let done = expectation(description: "existing link reused")
+            engine.identify("A", jwt: token) { result in
+                XCTAssertEqual(result, .reusedLink)
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 2)
+            XCTAssertEqual(engine.view.record?.confirmed?.key, key)
+            XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+        }
+
+        let first = expectation(description: "new unverified link")
+        engine.identify("A") { result in
+            XCTAssertEqual(result, .linked(verified: false))
+            first.fulfill()
+        }
         try answer(.intent)
         try answer(.link)
-        engine.identify("A")
-        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
-        engine.identify("A", jwt: jwt)
-        try answer(.intent)
-        let retry = try api.take(.link)
-        guard case .success(let envelope) = try api.apply(retry) else { return XCTFail() }
-        let s = try XCTUnwrap(envelope.snapshot)
-        let unverified = MobileSnapshot(deviceId: s.deviceId, linkState: s.linkState, linkVersion: s.linkVersion,
-                                        tokenVersion: s.tokenVersion, stateSeq: s.stateSeq, providerStatus: "active",
-                                        guestPaused: true, linkVerified: false, linkRequestId: retry.key)
-        retry.reply(.success(.init(outcome: "applied", warning: nil, snapshot: unverified, receipt: retry.key, data: [:])))
-        engine.identify("A", jwt: jwt)
-        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
-        engine.identify("A", jwt: "new.payload.signature")
-        try answer(.intent)
-        try answer(.link)
-        XCTAssertEqual(engine.view.record?.confirmed?.verified, true)
-        engine.identify("A", jwt: "third.payload.signature")
-        XCTAssertFalse(engine.queue.sync { engine.flight != nil })
+        wait(for: [first], timeout: 2)
+        try assertReused()
+        try assertReused(jwt)
+        try assertReused("new.payload.signature")
+        XCTAssertEqual(engine.view.record?.confirmed?.verified, false)
+        XCTAssertEqual(api.history.filter { $0.op == .link }.count, 1)
     }
 
     private final class Provider: HightouchPushAuthDelegate {
@@ -217,9 +236,9 @@ final class MobileAuthFlow_Tests: XCTestCase {
         }
         wait(for: [refused], timeout: 2)
         try answer(.wipe)
-        XCTAssertNil(engine.view.record?.desired)
+        XCTAssertNil(engine.view.record?.session)
         engine.observe("aabb", fromOS: true)
-        XCTAssertNil(try answer(.register).fields["startPaused"])
+        XCTAssertNil(try answer(.register).fields["startLinkIntent"])
         XCTAssertFalse(engine.queue.sync { engine.flight != nil })
 
         let credentials = engine.runtime.credentials
@@ -282,7 +301,7 @@ final class MobileAuthFlow_Tests: XCTestCase {
         engine.configure(environment, host: host)
         let retry = try answer(.link, .failure(code: "jwt_missing", status: 401, retryAfter: nil))
         XCTAssertNil(retry.jwt)
-        try answer(.state) // The replay could have committed before the rejection.
+        XCTAssertNil(engine.view.record?.inFlight)
         XCTAssertEqual(engine.view.record?.authBlock, .missing)
         engine.trigger()
         engine.configure(environment, host: host)
@@ -291,15 +310,20 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertEqual(api.history.filter { $0.op == .link }.count, 2)
     }
 
-    func testProviderRefreshesRejectedLinkWithSameKeyAndExplicitSubject() throws {
+    func testProviderRefreshesRejectedLinkForSameSessionIntentAndExplicitSubject() throws {
         let provider = Provider()
         host.delegate = { provider }
         engine.configure(environment, host: host)
         engine.identify(" A ", jwt: jwt)
-        try answer(.intent)
+        let session = try XCTUnwrap(engine.view.record?.session?.id)
+        let intent = try answer(.intent)
         let failed = try answer(.link, .failure(code: "jwt_expired", status: 401, retryAfter: nil))
         let retry = try answer(.link)
-        XCTAssertEqual(retry.key, failed.key)
+        XCTAssertEqual(failed.jwt, jwt)
+        XCTAssertEqual(engine.view.record?.session?.id, session)
+        XCTAssertEqual(retry.fields["intentRequestId"] as? String, intent.key)
+        XCTAssertEqual(retry.request.body, failed.request.body)
+        XCTAssertEqual(engine.view.record?.confirmed?.key, retry.key)
         XCTAssertEqual(retry.jwt, "new.payload.signature")
         XCTAssertEqual(retry.fields["userId"] as? String, " A ")
         XCTAssertEqual(engine.view.record?.confirmed?.verified, true)

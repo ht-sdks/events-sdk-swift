@@ -22,6 +22,7 @@ final class MobileCrashSafety_Tests: XCTestCase {
             try f.recover()
             f.engine.trigger()
             try f.recover()
+            try f.settle([.state, .logout])
             XCTAssertNotNil(f.record?.guestVersion, f.trace)
             XCTAssertNil(f.server.devices[id]?.user, f.trace)
             XCTAssertEqual(f.operations.filter { $0 == .link }.count, 1, f.trace)
@@ -181,7 +182,7 @@ final class MobileCrashSafety_Tests: XCTestCase {
                 XCTAssertNil(try f.credentials.read(f.environment.key), f.trace)
                 if legacy {
                     XCTAssertTrue(f.engine.view.legacy, f.trace)
-                    XCTAssertNil(try f.records.index().active, f.trace)
+                    XCTAssertNil(try f.records.load()?.environment, f.trace)
                 } else {
                     XCTAssertEqual(f.record?.deletion, .confirmed, f.trace)
                 }
@@ -198,11 +199,16 @@ final class MobileCrashSafety_Tests: XCTestCase {
             f.launch()
             try f.recover()
             try f.command { f.engine.identify("B") }
-            // A journaled but unsent intent cannot be probed under the floor.
-            let intent = f.inFlight ? try f.server.take(.intent) : nil
-            XCTAssertNotNil(f.record?.attempts[.intent], f.trace)
+            // Recovery of a hold uses the independent state pool.
+            var intent = f.inFlight ? try f.server.take() : nil
+            if let probe = intent, probe.op == .state {
+                try f.deliver(probe, f.server.apply(probe))
+                intent = try f.server.take(.intent)
+            }
+            if let intent { XCTAssertEqual(intent.op, .intent, f.trace) }
+            XCTAssertEqual(f.record?.inFlight?.operation, .intent, f.trace)
             try f.command { f.engine.logout() }
-            try f.settle([.logout])
+            try f.settle([.state, .logout])
             XCTAssertEqual(f.record?.floors[.standard], f.inputs.now.addingTimeInterval(60), f.trace)
             XCTAssertNotNil(f.record?.guestVersion, f.trace)
             XCTAssertNil(f.server.devices[id]?.user, f.trace)

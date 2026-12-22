@@ -41,10 +41,6 @@ extension HightouchPush {
             bindingLock.unlock()
         }
     }
-    private static let legacyNotice: Void = {
-        print("[HightouchPush] Push delivery on current backends requires mobileRegion.")
-    }()
-
     static func configureMobile(analytics: Analytics, config: HightouchPushConfig,
                                 bundlePath: String = Bundle.main.bundlePath) -> MobileBinding {
         let old = mobile.engine
@@ -66,14 +62,10 @@ extension HightouchPush {
                 }
                 let host = MobileHost(
                     gate: { MobileGate(enabled: analytics.enabled, collection: analytics.dataCollectionEnabled) },
-                    appId: config.appId,
-                    delegate: { config.authDelegate }, analyticsUser: { analytics.userId },
+                    delegate: { config.authDelegate },
                     cachedToken: { HightouchPush.deviceTokenHex },
                     requestToken: { requestMobileToken() },
                     identityChanged: { HightouchMessages.identityDidChange() },
-                    cleanup: { environment, legacy in
-                        CepEventTracking.retireLegacy(analytics: analytics, environment: environment, legacy: legacy)
-                    },
                     report: { code in analytics.reportInternalError(MobileError(code: code)) },
                     interval: config.tokenUploadInterval
                 )
@@ -88,7 +80,6 @@ extension HightouchPush {
                 }
             }
         }
-        if !next.mobile { _ = legacyNotice }
         bindingLock.lock()
         binding = next
         bindingLock.unlock()
@@ -150,8 +141,8 @@ extension HightouchPush {
         guard let r = mobile.record else { return ["unavailable": mobile.failure.rawValue] }
         var result = ["environment": r.environment.key, "baseURL": r.environment.baseURL.absoluteString,
                       "deviceId": r.deviceId, "generation": r.generation, "installation": r.state.rawValue,
-                      "logout": String(r.logout != nil), "wipe": String(r.wipe != nil),
-                      "blocked": String(describing: r.blocked), "retryFloors": String(describing: r.floors),
+                      "logout": String(r.unlinking), "wipe": String(r.wipe),
+                      "retryFloors": String(describing: r.floors),
                       "observedSuffix": String(r.observed?.value.suffix(4) ?? ""), "confirmedSuffix": r.acknowledged?.suffix ?? ""]
         if let s = r.snapshot {
             result["linkState"] = s.linkState
@@ -159,7 +150,6 @@ extension HightouchPush {
             result["tokenVersion"] = String(s.tokenVersion)
             result["stateSeq"] = String(s.stateSeq)
             result["providerStatus"] = s.providerStatus
-            result["guestPaused"] = String(s.guestPaused)
             result["linkVerified"] = String(s.linkVerified)
         }
         return result

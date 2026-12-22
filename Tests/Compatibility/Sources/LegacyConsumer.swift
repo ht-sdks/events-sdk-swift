@@ -46,3 +46,14 @@ private func lifecycle(userId: String, token: Data, traits: [String: Any]?) {
 private func identifyFromAsyncCode(userId: String) async {
     HightouchPush.identify(userId: userId)
 }
+
+// Exercise the opt-in API without changing any of the legacy call sites above.
+@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
+private func mobileSignIn(appId: String, analytics: Analytics, userId: String, jwt: String) async {
+    let config = HightouchPushConfig(appId: appId, mobileRegion: .awsUsEast1)
+    HightouchPush.initialize(analytics: analytics, config: config)
+    let result = await HightouchPush.identify(userId: userId, jwt: jwt)
+    if result == .reusedLink {
+        let _: HightouchPushLinkState = HightouchPush.linkState
+    }
+}

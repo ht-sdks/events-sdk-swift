@@ -116,7 +116,7 @@ private struct DataCollectionPanel: View {
             statusRow("Data deletion", value: status.deletion, identifier: "status.deletion")
             statusRow("Push Permission", value: pushPermission, identifier: "status.pushPermission")
             statusRow("APNs", value: session.apnsStatus, identifier: "status.apnsToken")
-            Button("Request APNs callback") { UIApplication.shared.registerForRemoteNotifications() }
+            Button("Request APNs callback") { session.requestAPNs() }
             DisclosureGroup("Mobile diagnostics") {
                 ForEach(status.diagnostics.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
                     statusRow(key, value: value, identifier: "status.\(key)")
@@ -125,6 +125,9 @@ private struct DataCollectionPanel: View {
             }
 
             Divider()
+
+            Toggle("Analytics enabled", isOn: $session.analyticsEnabled)
+                .accessibilityIdentifier("analytics.enabled")
 
             Button {
                 setDataCollectionEnabled(false)
