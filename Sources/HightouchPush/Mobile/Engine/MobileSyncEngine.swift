@@ -67,7 +67,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var reported = Set<String>()
     var retries = [MobileOperation: Int]()
     var parked = Set<MobileOperation>()
-    var configurationBlock: Date?
+    var configurationBlocked = false
     var requestedToken = false
     var blockedProbe = false
     var pendingConsent = [ConsentWork]()
@@ -111,7 +111,7 @@ final class MobileSyncEngine: @unchecked Sendable {
             if changed {
                 deferredInputs.removeAll()
                 pendingSafety = nil // decommission supersedes either safety intent
-                configurationBlock = nil
+                configurationBlocked = false
                 blockedProbe = false
             }
             self.host = host
@@ -171,7 +171,6 @@ final class MobileSyncEngine: @unchecked Sendable {
             parked.removeAll()
             retries.removeAll()
         }
-        if let date = configurationBlock, date <= runtime.now() { configurationBlock = nil }
         if !initialized || unavailable == .credentialStorage {
             do {
                 if dirty, let record { try runtime.records.save(record); dirty = false }
@@ -260,7 +259,7 @@ final class MobileSyncEngine: @unchecked Sendable {
         if case .failed = previous.deletion { decommissionFailure = previous.deletion }
         try runtime.records.remove()
         requestedToken = false
-        configurationBlock = nil
+        configurationBlocked = false
         try bootstrap()
     }
 

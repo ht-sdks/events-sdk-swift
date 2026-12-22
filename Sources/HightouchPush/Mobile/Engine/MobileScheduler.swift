@@ -17,6 +17,12 @@ enum MobilePool: String, Codable {
 }
 
 enum RetryPolicy {
+    static let maxFloorDelay: TimeInterval = 86_400
+
+    static func remaining(until floor: Date?, now: Date) -> TimeInterval {
+        min(maxFloorDelay, max(0, floor?.timeIntervalSince(now) ?? 0))
+    }
+
     static func delay(_ count: Int, safety: Bool, jitter: Double, retryAfter: TimeInterval?) -> TimeInterval {
         let base = min(safety ? 60 : 300, pow(2, Double(count)))
         return min(3600, max(retryAfter ?? 0, base * jitter))
@@ -86,7 +92,7 @@ struct MobileScheduler {
     var retryKey: String?
 
     func canRepeat(_ write: InFlight, _ r: MobileRecord) -> Bool {
-        gate.open && r.observed?.launch == launch && write.tokenHash == r.observed?.hash &&
+        gate.open && !configurationBlocked && r.observed?.launch == launch && write.tokenHash == r.observed?.hash &&
             write.metadataHash == metadata.hash && (0..<86400).contains(now.timeIntervalSince(write.at))
     }
 
@@ -94,7 +100,7 @@ struct MobileScheduler {
         func ready(_ op: MobileOperation) -> Bool {
             let safety = r.wipe || r.unlinking || r.stateProbe == .unsubscribe
             if let failure = r.failures[op], failure.blocked != nil, failure.input == fingerprint(op, r) { return false }
-            return (safety || !parked.contains(op)) && (r.floors[.pool(op)] ?? .distantPast) <= now
+            return (safety || !parked.contains(op)) && RetryPolicy.remaining(until: r.floors[.pool(op)], now: now) == 0
         }
         func send(_ op: MobileOperation) -> Action { ready(op) ? .write(op) : .idle }
         guard gate.enabled else { return .idle }
@@ -127,7 +133,9 @@ struct MobileScheduler {
             let heartbeat = age >= interval || age < 0 || metadata.hash != r.acknowledged?.metadataHash
             if changed ? fresh : heartbeat && r.snapshot?.providerStatus == "active" { return .write(.token) }
         }
-        if signingIn && r.authBlock == nil && (r.floors[.verification] ?? .distantPast) <= now { return send(.link) }
+        if signingIn && r.authBlock == nil && RetryPolicy.remaining(until: r.floors[.verification], now: now) == 0 {
+            return send(.link)
+        }
         return .idle
     }
 

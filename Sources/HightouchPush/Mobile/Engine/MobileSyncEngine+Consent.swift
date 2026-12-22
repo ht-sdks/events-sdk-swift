@@ -75,6 +75,10 @@ extension MobileSyncEngine {
     }
 
     private func authorize(_ work: ConsentWork, reason: HightouchPushJWTRequestReason) {
+        // An ambiguous unsubscribe may ask for a full read while collection is off.
+        if let rejection = consentRejection(work.request, gate: host.gate()) {
+            return work.complete(rejection)
+        }
         guard let user = work.user else { return enqueue(work) }
         work.cache.token(userId: user, sessionId: work.authSession,
                          explicit: work.token, delegate: host.delegate(), reason: reason) { [weak self] token in
@@ -96,7 +100,11 @@ extension MobileSyncEngine {
 
     private func enqueue(_ work: ConsentWork) {
         guard record?.generation == work.context.generation, record?.session?.id == work.context.sessionId,
-              record?.wipe == false, record?.unlinking == false else { return }
+              record?.wipe == false, record?.unlinking == false else {
+            // A probe can discover a pending unlink without invalidating the consent queue.
+            return work.complete(consentRejection(work.request, gate: host.gate())
+                ?? .failure(code: "superseded", status: 0, retryAfter: nil))
+        }
         pendingConsent.append(work)
         queue.async { self.drive() }
     }
@@ -122,8 +130,7 @@ extension MobileSyncEngine {
             queue.async { self.drive() }
             return
         }
-        flightConsent = work.complete
-        transmit(work.request, jwt: work.token) { [weak self] response in
+        transmit(work.request, jwt: work.token, consent: work.complete) { [weak self] response in
             guard let self else { return }
             self.receiveConsent(response, work: work)
             self.drive()

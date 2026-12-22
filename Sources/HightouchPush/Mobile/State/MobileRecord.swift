@@ -90,9 +90,9 @@ struct MobileRecord: Codable {
     }
 
     func inboxFence(userId: String, token: String) -> String? {
-        guard !wipe, session?.matches(userId) == true, let link = confirmed,
+        guard !wipe, snapshot?.providerStatus == "active", let session, session.matches(userId), let link = confirmed,
               let ack = acknowledged, observed?.value == token, observed?.hash == ack.hash else { return nil }
-        return link.key
+        return [generation, session.id, link.key, ack.hash].joined(separator: ":")
     }
 
     mutating func setSession(_ user: MobileSession?) {

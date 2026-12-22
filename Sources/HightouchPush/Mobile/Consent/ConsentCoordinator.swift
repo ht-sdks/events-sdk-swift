@@ -147,8 +147,8 @@ final class ConsentCoordinator {
     private func receive(_ response: MobileResponse, for call: Call) {
         switch response {
         case .failure(let code, let status, _):
-            if status == 0 { return finish(call, Self.localRejection(code)) }
             if code == "superseded" { return finish(call, .superseded) }
+            if status == 0 { return finish(call, Self.localRejection(code)) }
             if status == 429 || (status == 503 && MobileResponse.definitive503.contains(code)) {
                 return finish(call, .deferred(code))
             }
@@ -169,7 +169,7 @@ final class ConsentCoordinator {
                 if call.request.intentOnly, let value = envelope.data["consentVersion"] as? String, !value.isEmpty {
                     return finish(call, .prepared(.init(value, for: call.binding, now: call.now)))
                 }
-                if call.request.operation == .profileWrite && envelope.data.isEmpty {
+                if call.request.operation == .profileWrite && MobileEnvelope.isBlindWrite(envelope.data) {
                     let warning = envelope.warning.flatMap(HightouchPushJWTError.init(rawValue:))
                     return finish(call, .savedUnverified(warning: warning))
                 }

@@ -43,6 +43,71 @@ final class MobileConsentGate_Tests: XCTestCase {
         .success(.init(outcome: "accepted", warning: warning, snapshot: nil, receipt: nil, data: [:]))
     }
 
+    func testProbeDiscoveringUnlinkDuringJWTRequestReleasesConsentBinding() throws {
+        let f = try RecoveryFixture()
+        let delegate = Delegate()
+        let waiting = expectation(description: "JWT requested")
+        var reply: CheckedContinuation<String?, Never>?
+        delegate.provide = {
+            await withCheckedContinuation {
+                reply = $0
+                waiting.fulfill()
+            }
+        }
+        f.host.delegate = { delegate }
+        let id = try f.register()
+        f.engine.observe("bbbb", fromOS: true)
+        try f.answer(.token, with: .failure(code: "stale_token", status: 409, retryAfter: nil))
+        let request = ConsentRequest(operation: .profileRead, pkid: "A", topicId: topic,
+                                     status: nil, version: nil, jwt: nil)
+        let result = try submit(f, request) {
+            wait(for: [waiting], timeout: 3)
+            f.server.devices[id]?.intent = mobileID()
+            f.server.devices[id]?.linkVersion += 1
+            f.server.devices[id]?.sequence += 1
+            try f.answer(.state)
+            XCTAssertEqual(f.record?.linkState, .unlinking)
+            reply?.resume(returning: jwt)
+        }
+        XCTAssertEqual(result, .deferred("unlinking"))
+        try f.answer(.logout)
+        try f.answer(.token)
+        let next = try submit(f, read()) { try f.answer(.profileRead) }
+        guard case .loaded = next else { return XCTFail("The binding should be reusable after unlink") }
+        XCTAssertEqual(f.operations.filter { $0 == .profileRead }.count, 1)
+    }
+
+    func testLostCredentialSupersedesUnsentProfileWriteBeforeReservingConsent() throws {
+        let f = try RecoveryFixture()
+        try f.register()
+        let request = ConsentRequest(operation: .profileWrite, pkid: "A", topicId: topic,
+                                     status: .subscribed, version: .init(external: "v1"), jwt: jwt)
+        try f.credentials.delete(f.environment.key)
+        f.credentials.onRead = { [weak engine = f.engine] in XCTAssertNil(engine?.flightConsent) }
+        XCTAssertEqual(try submit(f, request), .superseded)
+        XCTAssertEqual(f.record?.state, .invalidated)
+        XCTAssertFalse(f.server.hasPending)
+        XCTAssertEqual(f.operations, [.register])
+    }
+
+    func testAmbiguousUnsubscribeDoesNotAuthorizeFullRereadWithCollectionOff() throws {
+        let f = try RecoveryFixture()
+        let delegate = Delegate()
+        let authorized = expectation(description: "only the unsubscribe requests authorization")
+        authorized.assertForOverFulfill = true
+        delegate.provide = { authorized.fulfill(); return nil }
+        f.host.delegate = { delegate }
+        try f.register()
+        f.inputs.collection = false
+        let request = ConsentRequest(operation: .profileWrite, pkid: "A", topicId: topic,
+                                     status: .unsubscribed, version: .init(external: "v1"), jwt: nil)
+        let result = try submit(f, request) { try f.answer(.profileWrite, with: .ambiguous) }
+        wait(for: [authorized], timeout: 3)
+        XCTAssertEqual(result, .indeterminate(current: nil))
+        XCTAssertEqual(try submit(f, request), .needsVersion(.alreadyUsed))
+        XCTAssertEqual(f.operations, [.register, .profileWrite])
+    }
+
     func testGateClosingWhileProviderWaitsPreservesDisplayedVersion() throws {
         for disabled in [true, false] {
             let f = try RecoveryFixture()

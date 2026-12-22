@@ -6,8 +6,8 @@ public struct HightouchPushConfig {
     /// Included in every push token event.
     public let appId: String
 
-    /// Selects the acknowledged Mobile API on iOS and Mac Catalyst. Nil retains
-    /// legacy analytics token events, not supported by current push backends.
+    /// On iOS and Mac Catalyst, set the region only for `mobile_api` push apps.
+    /// Leave it `nil` for `legacy` push apps, which use analytics token events.
     public var mobileRegion: HightouchMobileRegion?
     public weak var authDelegate: (any HightouchPushAuthDelegate)?
     var overrideURL: URL?

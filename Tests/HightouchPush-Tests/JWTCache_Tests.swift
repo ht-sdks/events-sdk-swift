@@ -137,6 +137,23 @@ final class JWTCache_Tests: XCTestCase {
         wait(for: [done], timeout: 2)
     }
 
+    func testDelegateCannotRefreshWithTheJustRejectedToken() {
+        for error in [HightouchPushJWTError.expired, .invalid] {
+            let done = expectation(description: "no retry using \(error)")
+            let provider = Provider { _, _ in "a.b.rejected" }
+            queue.sync {
+                cache.set("a.b.rejected", userId: "u", sessionId: "s")
+                cache.reject("a.b.rejected", userId: "u", sessionId: "s", error: error)
+                cache.token(userId: "u", sessionId: "s", explicit: nil, delegate: provider, reason: .rejected(error)) {
+                    XCTAssertNil($0)
+                    done.fulfill()
+                }
+            }
+            wait(for: [done], timeout: 2)
+            queue.sync { XCTAssertNil(cache.current(userId: "u", sessionId: "s")) }
+        }
+    }
+
     func testLaterRejectionsInSameSessionCanRefreshAgain() {
         for replacement in ["a.b.first", "a.b.second"] {
             let done = expectation(description: "fresh token for this rejection")

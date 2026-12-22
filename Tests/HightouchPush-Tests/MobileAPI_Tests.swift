@@ -238,6 +238,14 @@ final class MobileAPI_Tests: XCTestCase {
         guard case .success(let unverified) = decode(200, accepted, for: write) else { return XCTFail() }
         XCTAssertEqual(unverified.warning, "jwt_missing")
         XCTAssertTrue(unverified.data.isEmpty)
+        let additive = accepted.replacingOccurrences(of: "{}", with: #"{"futureField":true}"#)
+        guard case .success = decode(200, additive, for: write) else { return XCTFail("Additive metadata rejected") }
+        for field in ["topicId", "source", "consentStatus", "consentVersion"] {
+            let disclosed = additive.replacingOccurrences(of: "futureField", with: field)
+            guard case .ambiguous = decode(200, disclosed, for: write) else {
+                return XCTFail("Blind write unexpectedly disclosed \(field)")
+            }
+        }
         let read = try MobileRequest(operation: .guestRead, fields: ["deviceId": device, "topicId": topic, "expectedLinkVersion": 0])
         let guest = #"{"requestId":"\#(key)","outcome":"unchanged","data":{"topicId":"\#(topic)","consentVersion":"v2","consentStatus":"subscribed","source":"default"}}"#
         guard case .success(let value) = decode(200, guest, for: read) else { return XCTFail() }
@@ -261,6 +269,7 @@ final class MobileAPI_Tests: XCTestCase {
             (401, #"{"code":"jwt_expired"}"#, "jwt_expired"),
             (403, #"{"code":"jwt_subject_mismatch"}"#, "jwt_subject_mismatch"),
             (409, #"{"code":"stale_link"}"#, "stale_link"),
+            (409, #"{"code":"mobile_import_disabled"}"#, "http_409"),
             (409, #"{"code":"installation_invalid"}"#, "http_409"),
             (400, #"{"code":"\#(jwt)"}"#, "http_400"),
             (503, #"{"code":"verification_unavailable"}"#, "verification_unavailable"),

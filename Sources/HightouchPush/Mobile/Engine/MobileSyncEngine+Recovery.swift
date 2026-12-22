@@ -4,17 +4,22 @@ extension MobileSyncEngine {
     func handleError(_ code: String, status: Int, after: TimeInterval?, op: MobileOperation, jwt: String?, retry: Bool) {
         guard let r = record else { return }
         let key = scheduler.fingerprint(op, r)
-        if retry && op == .register && status != 409 && r.inFlight?.sessionId != nil {
-            // Refusing this replay doesn't establish that the original sign-in failed.
-            return backoff(.state, after: after)
-        }
+        let uncertainSignIn = retry && op == .register && r.inFlight?.sessionId != nil
         if code == "unsupported_region" || code == "mobile_not_enabled" {
             report(code)
-            configurationBlock = code == "unsupported_region" ? .distantFuture : runtime.now().addingTimeInterval(60)
-            if r.wipe || r.unlinking || r.stateProbe == .unsubscribe { backoff(op, after: 60) }
+            // A push app's registration method is immutable. Only outstanding
+            // cleanup can justify a retry without a new launch or environment.
+            configurationBlocked = true
+            if r.wipe || r.unlinking || r.stateProbe == .unsubscribe {
+                backoff(uncertainSignIn ? .state : op, after: max(60, after ?? 0))
+            }
             if op == .logout { retryKey = r.inFlight?.key }
-            else if op != .state && op != .wipe { record?.inFlight = nil }
+            else if op != .state && op != .wipe && !uncertainSignIn { record?.inFlight = nil }
             return
+        }
+        if uncertainSignIn && status != 409 {
+            // Refusing this replay doesn't establish that the original sign-in failed.
+            return backoff(.state, after: after)
         }
         if status == 429 || status == 503 {
             // A verifier outage doesn't consume the token or guest-read budget.
@@ -38,7 +43,7 @@ extension MobileSyncEngine {
                 if let write = r.inFlight, write.operation == .register {
                     // A 401 can precede commit. Never forget the registration's
                     // intent or claim its address on the strength of a cache.
-                    if runtime.now().timeIntervalSince(write.at) >= 600 && !scheduler.canRepeat(write, r) {
+                    if !(0..<600).contains(runtime.now().timeIntervalSince(write.at)) && !scheduler.canRepeat(write, r) {
                         record?.inFlight = nil
                     } else {
                         retryKey = write.key

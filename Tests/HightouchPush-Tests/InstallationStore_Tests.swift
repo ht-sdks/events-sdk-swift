@@ -129,9 +129,11 @@ final class InstallationStore_Tests: XCTestCase {
 final class InMemoryInstallationStore: InstallationStoring {
     private var items: [String: InstallationCredential] = [:]
     private let lock = NSLock()
+    var onRead: (() -> Void)?
 
     func read(_ key: String) throws -> InstallationCredential? {
-        lock.withLock { items[key] }
+        onRead?()
+        return lock.withLock { items[key] }
     }
 
     func add(_ credential: InstallationCredential, for key: String) throws {

@@ -56,6 +56,7 @@ final class JWTCache {
     private var cached: Token?
     private var pending: Request?
     private var mismatches = Set<String>()
+    private var lastRejected: String?
 
     init(queue: DispatchQueue, timeout: TimeInterval = 10, now: @escaping () -> Date = Date.init) {
         self.queue = queue
@@ -78,6 +79,7 @@ final class JWTCache {
         if !keepingTokens {
             owner = nil
             cached = nil
+            lastRejected = nil
             mismatches.removeAll()
         }
         request?.complete(nil)
@@ -109,7 +111,10 @@ final class JWTCache {
             mismatches.insert(mobileHash(Data(jwt.utf8)))
         }
         // A newer setter or provider answer may have arrived while the request was in flight.
-        if cached?.jwt == jwt { cached = nil }
+        if cached?.jwt == jwt {
+            lastRejected = mobileHash(Data(jwt.utf8))
+            cached = nil
+        }
     }
 
     private func usable(_ jwt: String) -> Bool {
@@ -148,7 +153,9 @@ final class JWTCache {
                 guard let self, let request, self.pending === request else { return }
                 self.pending = nil
                 request.cancel = nil
-                if let answer, self.usable(answer) { self.cached = Token(answer) }
+                if let answer, self.usable(answer), mobileHash(Data(answer.utf8)) != self.lastRejected {
+                    self.cached = Token(answer)
+                }
                 // On a failed proactive refresh, let the server decide about the original JWT.
                 request.complete(self.cached?.jwt)
             }

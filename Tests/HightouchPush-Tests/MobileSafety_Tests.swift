@@ -359,21 +359,79 @@ final class MobileSafety_Tests: XCTestCase {
         XCTAssertEqual(f.server.devices[id]?.token, "cccc")
     }
 
-    func testMobileNotEnabledAutomaticallyRetriesAtSixtySeconds() throws {
+    func testMobileNotEnabledParksRegistrationUntilNextLaunch() throws {
         for status in [403, 404] {
             let f = try RecoveryFixture()
             f.launch()
             f.engine.observe("aaaa", fromOS: true)
             let error = MobileResponse.failure(code: "mobile_not_enabled", status: status, retryAfter: nil)
             let first = try f.answer(.register, with: error)
-            f.advance(59)
+            XCTAssertTrue(f.inputs.timers.isEmpty)
+            f.advance(86_400)
+            f.engine.trigger()
+            f.engine.observe("aaaa", fromOS: true)
             XCTAssertFalse(f.inFlight)
             XCTAssertFalse(f.engine.view.legacy)
-            f.advance(1)
+            f.launch()
+            f.engine.observe("aaaa", fromOS: true)
             let retry = try f.answer(.register)
             XCTAssertEqual(try retry.wire.httpBody, try first.wire.httpBody)
             XCTAssertEqual(f.record?.state, .confirmed)
         }
+    }
+
+    func testConfigurationErrorDuringReplayKeepsUncertainSignInForLogout() throws {
+        let f = try RecoveryFixture()
+        f.launch()
+        f.engine.identify("A")
+        f.engine.observe("aaaa", fromOS: true)
+        let original = try f.server.take(.register)
+        f.engine.logout()
+        try f.answer(.state)
+        _ = try f.server.apply(original)
+        let retry = try f.answer(.register, with: .failure(code: "mobile_not_enabled", status: 403, retryAfter: nil))
+        XCTAssertEqual(retry.key, original.key)
+        XCTAssertEqual(f.record?.linkState, .unlinking)
+        f.advance(59)
+        XCTAssertFalse(f.inFlight)
+        f.advance(1)
+        try f.answer(.state)
+        try f.answer(.logout)
+        XCTAssertEqual(f.record?.linkState, .guest)
+        XCTAssertFalse(f.inFlight)
+    }
+
+    func testBackwardsClockCapsPersistedSafetyFloorWithoutRearming() throws {
+        let f = try RecoveryFixture()
+        try f.register(linked: true)
+        f.engine.logout()
+        try f.answer(.logout, with: .failure(code: "rate_limited", status: 429, retryAfter: 120))
+        f.inputs.now.addTimeInterval(-7 * 86_400)
+        f.launch()
+        try f.answer(.state)
+        let deadline = f.inputs.now.addingTimeInterval(86_400)
+        XCTAssertEqual(f.inputs.timers.last?.0, deadline)
+        XCTAssertEqual(try f.records.load()?.floors[.safety], deadline)
+        f.advance(86_399)
+        XCTAssertFalse(f.inFlight)
+        f.advance(1)
+        try f.answer(.logout)
+        XCTAssertEqual(f.record?.linkState, .guest)
+    }
+
+    func testNegativeRegistrationAgeDoesNotExtendRecheckWindow() throws {
+        let f = try RecoveryFixture()
+        f.launch()
+        f.engine.identify("A")
+        f.engine.observe("aaaa", fromOS: true)
+        _ = try f.server.take(.register)
+        f.inputs.now.addTimeInterval(-60)
+        f.inputs.collection = false
+        f.engine.logout()
+        try f.answer(.state)
+        XCTAssertNil(f.record?.inFlight)
+        XCTAssertFalse(f.inFlight)
+        XCTAssertTrue(f.inputs.timers.isEmpty)
     }
 
     func testMobileNotEnabledKeepsWipeAndRetriesWithCollectionOff() throws {

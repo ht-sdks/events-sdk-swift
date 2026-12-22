@@ -4,7 +4,7 @@ extension MobileSyncEngine {
     var scheduler: MobileScheduler {
         let now = runtime.now()
         return MobileScheduler(now: now, launch: runtime.launch, gate: host.gate(), metadata: runtime.metadata(),
-                               interval: host.interval, parked: parked, configurationBlocked: (configurationBlock ?? .distantPast) > now,
+                               interval: host.interval, parked: parked, configurationBlocked: configurationBlocked,
                                retryKey: retryKey)
     }
 
@@ -67,8 +67,11 @@ extension MobileSyncEngine {
     // Reserve, check and start on the writer. URLSession does all I/O
     // asynchronously. A cancelled task can still commit but cannot call back
     // into the next session: only the owner of this slot may finish it.
-    func transmit(_ request: MobileRequest, jwt: String?, completion: @escaping (MobileResponse) -> Void) {
+    func transmit(_ request: MobileRequest, jwt: String?, consent: ((MobileResponse) -> Void)? = nil,
+                  completion: @escaping (MobileResponse) -> Void) {
         guard let credential, let r = record, verifyCredential() else { return }
+        // Until credential preflight succeeds there is no possibly committed consent write.
+        flightConsent = consent
         let gate = host.gate()
         if flightConsent != nil {
             if let rejection = consentRejection(request, gate: gate) {
@@ -151,12 +154,19 @@ extension MobileSyncEngine {
     func scheduleTimer() {
         guard host.gate().enabled, let record else { return }
         let now = runtime.now()
-        var deadlines = record.floors.values.filter { $0 > now }
-        if let date = configurationBlock, date > now, date != .distantFuture { deadlines.append(date) }
-        guard let date = deadlines.min() else { return }
+        // Persist the cap once. Merely limiting the timer would re-arm it
+        // every day after a large backwards clock adjustment.
+        let ceiling = now.addingTimeInterval(RetryPolicy.maxFloorDelay)
+        if record.floors.values.contains(where: { $0 > ceiling }) {
+            self.record?.floors = record.floors.mapValues { min($0, ceiling) }
+            guard persist() else { return }
+        }
+        let next = record.floors.values.filter { $0 > now }.min()
+        let delay = RetryPolicy.remaining(until: next, now: now)
+        guard delay > 0 else { return }
         let id = mobileID()
         timer = id
-        runtime.delay(date.timeIntervalSince(now)) { [weak self] in
+        runtime.delay(delay) { [weak self] in
             self?.queue.async { [weak self] in
                 guard let self, self.timer == id else { return }
                 self.timer = nil

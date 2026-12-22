@@ -14,8 +14,10 @@ final class MessagesMobileFence_Tests: XCTestCase {
         var generation = "install-1"
         var session = "session-1"
         var afterNextFence: (() -> Void)?
+        var engine: MobileSyncEngine?
 
         func fence(userId: String, token: String) -> String? {
+            if let engine { return engine.view.record?.inboxFence(userId: userId, token: token) }
             guard let confirmedUser, confirmedUser.utf8.elementsEqual(userId.utf8),
                   confirmedToken == token else { return nil }
             let snapshot = "\(generation):\(session):\(confirmedToken)"
@@ -102,6 +104,57 @@ final class MessagesMobileFence_Tests: XCTestCase {
         identity.confirmedToken = identity.token
         try sync(updatesCooldown: false)
         XCTAssertEqual(StubMessagesURLProtocol.requestCount, 2)
+    }
+
+    func testEngineFenceRejectsInactiveProvidersAndPreservesCachedInbox() throws {
+        let f = try RecoveryFixture()
+        let id = try f.register(linked: true)
+        identity.engine = f.engine
+        identity.owner = MessageOwner(kind: .userId, id: "A")
+        identity.token = "aaaa"
+        try replaceAllSync(store, [makeMessage(id: "cached")], owner: identity.owner)
+        for status in ["invalid", "unregistered"] {
+            f.server.devices[id]?.provider = status
+            f.server.devices[id]?.sequence += 1
+            f.engine.queue.sync { f.engine.record?.stateProbe = .ordinary }
+            f.engine.trigger()
+            try f.answer(.state)
+            XCTAssertEqual(f.record?.snapshot?.providerStatus, status)
+            XCTAssertNil(f.record?.inboxFence(userId: "A", token: identity.token))
+            try sync(force: true)
+            XCTAssertEqual(StubMessagesURLProtocol.requestCount, 0)
+            assertCacheAndCooldownUntouched(owner: identity.owner)
+        }
+    }
+
+    func testEngineTokenRotationBypassesCooldownAndQueuesBehindStaleFetch() throws {
+        let f = try RecoveryFixture()
+        try f.register(linked: true)
+        identity.engine = f.engine
+        identity.owner = MessageOwner(kind: .userId, id: "A")
+        identity.token = "aaaa"
+        let initial = try XCTUnwrap(f.record?.inboxFence(userId: "A", token: "aaaa"))
+        try sync()
+        try sync()
+        XCTAssertEqual(StubMessagesURLProtocol.requestCount, 1)
+
+        f.engine.observe("bbbb", fromOS: true)
+        try f.answer(.token)
+        identity.token = "bbbb"
+        XCTAssertNotEqual(initial, try XCTUnwrap(f.record?.inboxFence(userId: "A", token: "bbbb")))
+        let followUp = expectation(description: "fetch for the latest confirmed token")
+        StubMessagesURLProtocol.onRequest = { [identity, coordinator] count in
+            guard count == 2 else { return }
+            f.engine.observe("cccc", fromOS: true)
+            do { try f.answer(.token) } catch { return XCTFail("\(error)") }
+            identity.token = "cccc"
+            coordinator?.sync(force: false) { _ in followUp.fulfill() }
+        }
+        try sync()
+        wait(for: [followUp], timeout: 5)
+        XCTAssertEqual(StubMessagesURLProtocol.capturedRequests.map {
+            $0.value(forHTTPHeaderField: "x-hightouch-device-token")
+        }, ["aaaa", "bbbb", "cccc"])
     }
 
     func testStaleEmptyResponseCannotClearCacheOrStampCooldown() throws {

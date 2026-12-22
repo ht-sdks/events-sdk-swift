@@ -83,7 +83,7 @@ final class ConsentCoordinator_Tests: XCTestCase {
         let prepared = run(read(prepare: true), success("accepted", ["consentVersion": "intent"], warning: "jwt_missing"))
         guard case .prepared(let version) = prepared else { return XCTFail() }
         XCTAssertEqual(sent.first?.bodyFields["intentOnly"] as? Bool, true)
-        XCTAssertEqual(run(write(version), success("accepted", [:], warning: "jwt_expired")),
+        XCTAssertEqual(run(write(version), success("accepted", ["extra": true], warning: "jwt_expired")),
                        .savedUnverified(warning: .expired))
         XCTAssertEqual(run(write(version)), .needsVersion(.alreadyUsed))
         XCTAssertEqual(sent.map(\.operation), [.profileRead, .profileWrite])

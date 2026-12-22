@@ -23,6 +23,11 @@ struct MobileEnvelope: CustomStringConvertible {
     let data: [String: Any]
 
     var description: String { "MobileEnvelope(\(outcome))" }
+
+    static func isBlindWrite(_ data: [String: Any]) -> Bool {
+        // Forward-compatible metadata is fine, but an unverified write cannot reveal a preference.
+        Set(["topicId", "source", "consentStatus", "consentVersion"]).isDisjoint(with: data.keys)
+    }
 }
 
 enum MobileResponse {
@@ -66,7 +71,7 @@ enum MobileResponse {
         401: ["jwt_missing", "jwt_invalid", "jwt_expired", "installation_invalid"],
         403: ["jwt_subject_mismatch", "forbidden", "mobile_not_enabled"],
         409: ["stale_link", "stale_token", "stale_consent", "token_occupied", "device_occupied",
-              "idempotency_conflict", "mobile_import_disabled", "guest_unavailable", "link_pending",
+              "idempotency_conflict", "guest_unavailable", "link_pending",
               "registration_required", "workspace_misconfigured"],
         413: ["payload_too_large"],
         415: ["unsupported_media_type"],
@@ -135,7 +140,7 @@ private extension MobileEnvelope {
     }
 
     static func validConsent(_ data: [String: Any], outcome: String, request: MobileRequest) -> Bool {
-        if outcome == "accepted", request.operation == .profileWrite { return data.isEmpty }
+        if outcome == "accepted", request.operation == .profileWrite { return isBlindWrite(data) }
         let fields = request.bodyFields
         if request.operation == .profileRead, fields["intentOnly"] as? Bool == true {
             return outcome == "accepted" && (data["consentVersion"] as? String)?.isEmpty == false

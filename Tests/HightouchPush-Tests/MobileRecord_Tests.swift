@@ -128,6 +128,28 @@ final class MobileRecord_Tests: XCTestCase {
         }
     }
 
+    func testInterruptedMigrationRetainsPendingWipeAndCleansUpOnRestore() throws {
+        for afterRename in [false, true] {
+            let fixture = try RecoveryFixture()
+            let id = try fixture.register(linked: true)
+            let env = fixture.environment
+            let index = fixture.directory.appendingPathComponent("mobile-index.json")
+            let old = fixture.directory.appendingPathComponent("mobile-\(env.key).json")
+            try JSONEncoder().encode(["active": env]).write(to: index)
+            try Data(#"{"wipe":{}}"#.utf8).write(to: old)
+            var interrupted = fixture.records
+            interrupted.boundary = { if $0 == afterRename { throw Crash.interrupted } }
+            XCTAssertThrowsError(try interrupted.restore(env, credentials: fixture.credentials))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+            fixture.inputs.collection = false
+            fixture.launch()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+            try fixture.drain()
+            XCTAssertNil(fixture.server.devices[id])
+            XCTAssertEqual(fixture.record?.deletion, .confirmed)
+        }
+    }
+
     func testRemovingRegionDuringUpgradeRevokesTheOldInstallationBeforeLegacyMode() throws {
         let fixture = try RecoveryFixture()
         let id = try fixture.register(linked: true)

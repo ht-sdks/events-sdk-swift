@@ -50,9 +50,6 @@ struct MobileRecordStore {
         try boundary(false)
         guard rename(stage.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
         try boundary(true)
-        // The old keyed record may contain a provider token. Remove it only
-        // once the replacement is durable (also covers interrupted migration).
-        try? FileManager.default.removeItem(at: path(value.environment.key))
     }
 
     func load() throws -> MobileRecord? {
@@ -65,7 +62,12 @@ struct MobileRecordStore {
     /// Only malformed bytes enter recovery. A locked file or Keychain is not
     /// permission to replace the installation or forget a pending deletion.
     func restore(_ target: MobileEnvironment?, credentials: InstallationStoring) throws -> MobileRecord? {
-        do { return try load() }
+        do {
+            let record = try load()
+            // A previous migration may have stopped just after the atomic rename.
+            if let record { try? FileManager.default.removeItem(at: path(record.environment.key)) }
+            return record
+        }
         catch is DecodingError, is MobileEnvironment.ValidationError {
             struct Header: Decodable { var active: MobileEnvironment?; var environment: MobileEnvironment? }
             let data = try Data(contentsOf: path("index"))
@@ -86,6 +88,10 @@ struct MobileRecordStore {
                fields["wipe"] is [String: Any] || fields["wipe"] as? Bool == true ||
                 (fields["deletion"] as? [String: Any])?["pending"] != nil {
                 guest.beginWipe()
+            }
+            if header?.active != nil {
+                try save(guest)
+                try? FileManager.default.removeItem(at: path(env.key))
             }
             return guest
         }
