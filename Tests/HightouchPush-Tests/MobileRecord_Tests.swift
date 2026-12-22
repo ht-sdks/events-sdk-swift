@@ -138,6 +138,67 @@ final class MobileRecord_Tests: XCTestCase {
         XCTAssertEqual(try reader.load()?.intent?.key, f.intent)
     }
 
+    func testObsoleteOrCorruptRecordRecoversCredentialAsGuestAndUnlinks() throws {
+        for obsolete in [true, false] {
+            let fixture = try RecoveryFixture()
+            let id = try fixture.register(linked: true)
+            let env = fixture.environment
+            let index = fixture.directory.appendingPathComponent("mobile-index.json")
+            if obsolete {
+                try JSONEncoder().encode(["active": env]).write(to: index)
+                let old = fixture.directory.appendingPathComponent("mobile-\(env.key).json")
+                try Data(#"{"attempts":{"register":{"body":"obsolete"}}}"#.utf8).write(to: old)
+            } else {
+                try Data("{".utf8).write(to: index)
+            }
+            fixture.inputs.collection = false
+            fixture.launch()
+            XCTAssertNil(fixture.engine.view.unavailable)
+            XCTAssertNil(fixture.record?.session)
+            XCTAssertEqual(try fixture.answer(.state).credential.deviceId, id)
+            try fixture.answer(.logout)
+            XCTAssertNotNil(fixture.record?.guestVersion)
+            XCTAssertNil(fixture.server.devices[id]?.user)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path), ["mobile-index.json"])
+        }
+    }
+
+    func testInterruptedMigrationRetainsPendingWipeAndCleansUpOnRestore() throws {
+        for afterRename in [false, true] {
+            let fixture = try RecoveryFixture()
+            let id = try fixture.register(linked: true)
+            let env = fixture.environment
+            let index = fixture.directory.appendingPathComponent("mobile-index.json")
+            let old = fixture.directory.appendingPathComponent("mobile-\(env.key).json")
+            try JSONEncoder().encode(["active": env]).write(to: index)
+            try Data(#"{"wipe":{}}"#.utf8).write(to: old)
+            var interrupted = fixture.records
+            interrupted.boundary = { if $0 == afterRename { throw Crash.interrupted } }
+            XCTAssertThrowsError(try interrupted.restore(env, credentials: fixture.credentials))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+            fixture.inputs.collection = false
+            fixture.launch()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+            try fixture.drain()
+            XCTAssertNil(fixture.server.devices[id])
+            XCTAssertEqual(fixture.record?.deletion, .confirmed)
+        }
+    }
+
+    func testRemovingRegionDuringUpgradeRevokesTheOldInstallationBeforeLegacyMode() throws {
+        let fixture = try RecoveryFixture()
+        let id = try fixture.register(linked: true)
+        let index = fixture.directory.appendingPathComponent("mobile-index.json")
+        try JSONEncoder().encode(["active": fixture.environment]).write(to: index)
+        fixture.inputs.collection = false
+        fixture.launch(legacy: true)
+        XCTAssertFalse(fixture.engine.view.legacy)
+        try fixture.drain()
+        XCTAssertEqual(fixture.operations.last, .wipe)
+        XCTAssertNil(fixture.server.devices[id])
+        XCTAssertTrue(fixture.engine.view.legacy)
+    }
+
     func testUnknownFieldsIgnoredAndOldSnapshotsNeverReplaceNewerOnes() throws {
         try store.save(f.pending)
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])

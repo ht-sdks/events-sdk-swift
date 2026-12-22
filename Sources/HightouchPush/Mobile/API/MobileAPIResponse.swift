@@ -112,10 +112,12 @@ enum MobileResponse: Sendable {
         case 400...499, 503:
             let retry = retryAfter(http)
             // The listener and shared WAF can answer before the Mobile API sees the request.
-            if status == 429 { return .failure(code: "rate_limited", status: status, retryAfter: retry) }
-            if status == 404 { return .failure(code: "mobile_not_enabled", status: status, retryAfter: retry) }
+            if status == 429 { return .failure(code: MobileFailureCode.rateLimited.rawValue, status: status, retryAfter: retry) }
+            if status == 404 { return .failure(code: MobileFailureCode.mobileNotEnabled.rawValue, status: status, retryAfter: retry) }
+            // A code is meaningful only at its own HTTP status. A gateway failure
+            // must never invalidate a credential; dependency_unavailable may follow a commit.
             if let data, let code = try? JSONDecoder().decode(Failure.self, from: data).code,
-               definitiveCodes[status]?.contains(code) == true {
+               MobileFailureCode(rawValue: code)?.status == status || HightouchPushJWTError(rawValue: code)?.status == status {
                 return .failure(code: code, status: status, retryAfter: retry)
             }
             // Never pass an arbitrary response string or an intermediary's error page to diagnostics.
@@ -125,22 +127,6 @@ enum MobileResponse: Sendable {
             return .ambiguous
         }
     }
-
-    // A code is meaningful only at its own HTTP status. In particular, a gateway failure
-    // must never invalidate a credential. dependency_unavailable may follow a commit.
-    static let definitive503: Set<String> = ["policy_unavailable", "verification_unavailable"]
-    private static let definitiveCodes: [Int: Set<String>] = [
-        400: ["invalid_request", "parent_model_unmapped", "unsupported_region"],
-        401: ["jwt_missing", "jwt_invalid", "jwt_expired", "installation_invalid"],
-        403: ["jwt_subject_mismatch", "forbidden", "mobile_not_enabled"],
-        409: ["stale_link", "stale_token", "stale_consent", "token_occupied", "device_occupied",
-              "idempotency_conflict", "guest_unavailable", "link_pending",
-              "registration_required", "workspace_misconfigured"],
-        413: ["payload_too_large"],
-        415: ["unsupported_media_type"],
-        422: ["unknown_topic", "invalid_topic_channel"],
-        503: definitive503
-    ]
 
     private struct Failure: Decodable {
         let code: String
