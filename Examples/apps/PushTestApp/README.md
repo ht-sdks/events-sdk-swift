@@ -26,11 +26,12 @@ project and local xcconfig are ignored.
 
 ## Local services and TLS
 
-1. Follow the backend's `core/cep/mobile-api/LOCAL.md`: run `bin/cep-mobile-local`, then
-   start Tilt with `-l cep -l events` and
-   `LD_FLAG_OVERRIDES='{"cepMobileJwtSettings":true,"cepPushMockSkipDynamo":false}'`.
-   Use a Mobile-enabled mock app so dispatch reads real device rows. Configure a push
-   topic granted to the app, a mapped parent model and a distinct Push devices model for guests.
+1. In the backend checkout run `bin/cep-mobile-local` before Tilt reads the gateway
+   environment. Start Tilt with `-l cep -l events` and
+   `LD_FLAG_OVERRIDES='{"cepMobileApi":true,"cepPushMockSkipDynamo":false}'`.
+   **Create a new mock push app after enabling the flag** and check its immutable
+   `registration_method` is `mobile_api`. Configure JWT enforcement, grant `opt_in`
+   and `opt_out` push topics, map the parent model and set up Push devices for guests.
 2. Use the local TLS gateway. The Mac's `localhost:9097` is an upstream, **not an SDK
    base URL**. Route `https://cep-inapp-gateway.local.hightouch.dev` to that upstream,
    preserving paths (including `/v1/mobile` and `/v1/inapp`), methods, bodies and
@@ -97,39 +98,43 @@ Use hostnames without schemes (`//` starts an xcconfig comment).
 | `HIGHTOUCH_MESSAGES_HOST` | `cep-inapp-gateway.local.hightouch.dev`; independent of Mobile. The regional east-2 gateway does not serve inbox requests. |
 | `HIGHTOUCH_JWT_HOST` | `push-jwt.local.hightouch.dev`; clear to explicitly exercise a missing JWT |
 
-Changing Mobile environments or selecting Legacy (clear the Mobile host first) can
-decommission the previous installation. Use separate test installs for unrelated apps.
-Enabling the JWT host or toggling auto-clear reinitializes the SDK and requests a fresh
-token for a restored local user when collection is enabled. A failed token fetch never
-silently becomes an unauthenticated identify. To test a missing token after using a valid
-one, log out first to clear the SDK's in-memory session cache.
+Legacy requires a `legacy` app UUID and blank Mobile region and host. Changing environments
+can revoke the previous Mobile installation. Use separate installs for unrelated apps.
+On reconnect the sample requests a fresh JWT for a restored Mobile user if collection is
+enabled. A failed fetch never becomes an unauthenticated identify. Log out to clear the
+in-memory JWT before testing with no token.
 
 ## Manual checks
 
-- **Register:** allow notifications and wait for an OS callback and confirmed guest
-  registration in Mobile diagnostics. Check the base URL, installation ID, versions,
-  provider status and token suffixes. Request APNs callback asks iOS again; an unchanged
-  token is not rotation. For a genuine token change check that `tokenVersion` advances
-  without losing the link. Simulated notifications alone do not establish APNs ownership.
-- **Consent:** as guest, read a topic then subscribe/unsubscribe. After login repeat as
-  profile with a verified JWT. Also try Prepare for an update without reading the value.
-  For a conflict, read the same profile/topic on two devices, save on one, then submit
-  the old version on the other. Expect `409 stale_consent` (`staleConsent`); read and
-  confirm again. A local invalidation may instead give `needsVersion`.
-- **Link:** test Off, Warn and Enforce in the backend, with and without JWT. Compare the
-  identify result, local user and confirmed link. Without JWT expect unverified, unverified
-  with warning, and pending/rejected respectively. Supply a valid JWT and re-identify,
-  switch users, then log out. Confirm guest state and paused delivery after unlink.
-  Verify user inbox sync only after both link and token are confirmed.
-- **Wipe:** stop collection, log out or wipe while offline, then reconnect and relaunch.
-  Watch deletion status until resolved. Start collection and request a fresh OS callback;
-  check the new installation ID and guest state. Check both DELETE routes at the gateway:
-  no body, Content-Type or Transfer-Encoding, and absent or zero Content-Length.
+- **Upgrade:** sign in on a legacy app, then connect with the new Mobile UUID and region.
+  Expect guest registration after a fresh OS callback, not a link to the Analytics ID.
+  A Mobile request using the legacy UUID gets `403 mobile_not_enabled`. Legacy token
+  events, including `deleted`, have no effect on the Mobile app.
+- **Signed-in launch:** on a fresh install set `PUSH_TEST_MANUAL_APNS=1` in the Xcode
+  scheme. Identify first (`registrationRequired`), then tap **Request APNs callback**.
+  Inspect the gateway: `startLinkIntent: true`, `link_pending`, link version 0, intent
+  ID equal to the registration idempotency key, then PUT link without another intent.
+  With Enforce and no JWT, log out while pending and confirm DELETE cancels the intent.
+- **Link:** with no JWT, Off accepts unverified, Warn adds a warning, Enforce rejects.
+  Retry a pending sign-in with a valid JWT. Identify the linked user again: `reusedLink`
+  is not fresh verification. Check inbox sync waits for confirmed link and token. A real
+  APNs rotation advances `tokenVersion` without losing the link; simulated pushes alone
+  don't establish ownership.
+- **Consent:** as guest, change each topic, link a user, then log out. Read again:
+  `opt_out` defaults to subscribed, `opt_in` to unsubscribed. As a verified profile,
+  try Read and Prepare. Save the same topic on another device, then submit the old
+  opaque version. Expect `409 stale_consent` or local `needsVersion`; read and reconfirm.
+- **Resume:** disable **Analytics enabled**, stop data collection and log out. Re-enable
+  Analytics without foregrounding or restarting collection. Check pending unlink runs
+  once. Repeat with **Wipe Data** and watch deletion status. Test offline recovery
+  across relaunch. Start collection and request a fresh OS callback for a new guest
+  installation. Both DELETE routes must be bodyless with no Content-Type or
+  Transfer-Encoding and absent or zero Content-Length.
 - **Faults and dispatch:** in the private gateway drop the response *after commit* once for
   each write. Check state probes and idempotent lifecycle recovery, exact DELETE replay for
-  wipe, and `indeterminate` without automatic replay for ambiguous consent. Seed both a
-  legacy and a Mobile row for one test token and confirm a real mock dispatch selects the
-  active Mobile device exactly once. Record only redacted outcomes.
+  wipe, and `indeterminate` without automatic replay for ambiguous consent. In a workspace
+  with separate legacy and Mobile apps, wait for warehouse snapshots, then check mock
+  sends reach each eligible device once and respect guest choices. Record only redacted outcomes.
 - **Physical device:** check a silent push before first unlock after reboot and recovery
   on unlock, background completion of logout, reinstall, and backup restore to the same
   and a different device. Confirm no restored token alone can claim a new installation.

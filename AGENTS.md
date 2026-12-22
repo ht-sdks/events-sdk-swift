@@ -298,20 +298,28 @@ This version string is used in:
 
 ### Mobile push
 
-- `mobileRegion == nil` keeps legacy behavior unless an old Mobile installation
-  still needs decommissioning. Never fall back to analytics token events on failure.
+- Match the push app's immutable `registration_method`: `legacy` uses `mobileRegion == nil`
+  and rejects Mobile registration (`403 mobile_not_enabled`); `mobile_api` ignores all
+  legacy token events. Migrate to a new app. Never send legacy events as a fallback.
+- Never seed Mobile from Analytics or claim an address with cached APNs data. Identify
+  from the app session before the fresh OS callback. For a desired user, register with
+  `startLinkIntent: true`: `link_pending`, link version 0, intent ID = registration
+  idempotency key. PUT the link directly or DELETE to cancel. `.reusedLink` is not
+  JWT verification. Guests can choose topics; logout resets to topic defaults
+  (`opt_out` subscribed, `opt_in` unsubscribed). Keep consent versions opaque.
 - Run `swift test --filter 'Mobile|Consent|JWT|Installation'` for the injected
   transport, storage, auth, inbox and crash tests. `swift build --package-path Tests/Compatibility`
   checks source compatibility from outside the package. The real engine runs only
   in iOS / Mac Catalyst host apps; use injected stores everywhere else.
-- The writer queue owns the entire record. Persist before sending; never add a JWT
-  or installation secret to that record. A cancelled request may have committed.
-  Recover evidence independently from snapshot advancement, and never let ordinary
-  work delay logout or wipe. A cached APNs token may never claim an address.
+- The writer queue atomically replaces one state file: desired user, server snapshot,
+  at most one unresolved write. Persist before sending; JWTs stay in memory and the
+  installation secret in Keychain. A cancelled request may have committed. Recover
+  evidence independently of snapshot advancement. Never delay logout or wipe behind
+  ordinary work. `analytics.enabled` false → true must wake pending safety work even
+  with data collection off.
 - `build_push_test_app` generates the app and service extension from XcodeGen.
-  See `Examples/apps/PushTestApp/README.md` for TLS, local JWT and device checks.
-  Before release, require a mixed legacy/Mobile row dispatch test on the backend:
-  the old row must not suppress the Mobile delivery, and there must be just one send.
+  See `Examples/apps/PushTestApp/README.md` for TLS, local JWT, device checks and
+  dispatch in a workspace with separate legacy and Mobile apps.
 
 > **`swift test` on macOS runs ZERO iOS-gated tests.** Any test file wrapped in
 > `#if os(iOS) || targetEnvironment(macCatalyst)` contributes **nothing** to a plain `swift test`
