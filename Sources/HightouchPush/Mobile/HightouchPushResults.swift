@@ -19,6 +19,8 @@ public enum HightouchPushIdentifyResult: Sendable, Equatable {
     case reusedLink
     case registrationRequired
     case authenticationFailed(HightouchPushJWTError)
+    /// The reason is a diagnostic code (for example, `collection_disabled`), not a
+    /// display message or retry instruction. Treat unknown codes as deferred.
     case deferred(String)
     case superseded
     case unavailable(HightouchPushUnavailableReason)
@@ -26,6 +28,8 @@ public enum HightouchPushIdentifyResult: Sendable, Equatable {
 
 public enum HightouchPushDataDeletionStatus: Sendable, Equatable, Codable {
     case notRequested, pending, confirmed, noServerRecord
+    /// The reason is a diagnostic code, not a display message or retry instruction.
+    /// New codes may be added; treat unknown codes as failures.
     case failed(String)
     case unavailable(HightouchPushUnavailableReason)
 }

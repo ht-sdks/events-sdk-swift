@@ -5,6 +5,7 @@ import Foundation
 final class JWTCache {
     private struct Key: Equatable {
         let user: Data
+        // A → logout → A: a late rejection must not evict the new sign-in's token.
         let session: String
 
         init(_ userId: String, _ sessionId: String) {
@@ -17,17 +18,15 @@ final class JWTCache {
         let jwt: String
         let expiry: TimeInterval?
 
-        init(_ jwt: String) {
+        init(_ jwt: String, payload: Substring) {
             self.jwt = jwt
-            expiry = Self.decodeExpiry(jwt)
+            expiry = Self.decodeExpiry(payload)
         }
 
         // Only a refresh hint. Verification, including the subject and expiry, belongs to the server.
-        private static func decodeExpiry(_ jwt: String) -> TimeInterval? {
+        private static func decodeExpiry(_ encoded: Substring) -> TimeInterval? {
             struct Payload: Decodable { let exp: TimeInterval }
-            let parts = jwt.split(separator: ".")
-            guard parts.count == 3 else { return nil }
-            var payload = parts[1]
+            var payload = encoded
                 .replacingOccurrences(of: "-", with: "+")
                 .replacingOccurrences(of: "_", with: "/")
             payload += String(repeating: "=", count: (4 - payload.utf8.count % 4) % 4)
@@ -58,6 +57,9 @@ final class JWTCache {
     private var mismatches = Set<String>()
     private var lastRejected: String?
 
+    /// Test synchronization on the writer queue, including after a stale answer is discarded.
+    var didProcessProviderAnswer: (() -> Void)?
+
     init(queue: DispatchQueue, timeout: TimeInterval = 10, now: @escaping () -> Date = Date.init) {
         self.queue = queue
         self.timeout = timeout
@@ -66,11 +68,16 @@ final class JWTCache {
 
     /// Header safety and compact shape only. Don't require readable claims or a particular algorithm.
     static func valid(_ jwt: String) -> Bool {
+        validatedPayload(jwt) != nil
+    }
+
+    private static func validatedPayload(_ jwt: String) -> Substring? {
         let visibleASCII = UInt8(ascii: "!")...UInt8(ascii: "~")
         guard jwt.utf8.count <= 4096,
-              jwt.utf8.allSatisfy({ visibleASCII.contains($0) && $0 != UInt8(ascii: ",") }) else { return false }
-        let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
-        return parts.count == 3 && parts.allSatisfy { !$0.isEmpty }
+              jwt.utf8.allSatisfy({ visibleASCII.contains($0) && $0 != UInt8(ascii: ",") }) else { return nil }
+        let parts = jwt.split(separator: ".", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+        return parts[1]
     }
 
     func reset(keepingTokens: Bool = false) {
@@ -98,27 +105,39 @@ final class JWTCache {
 
     func set(_ jwt: String, userId: String, sessionId: String) {
         bind(userId, sessionId)
-        guard usable(jwt) else { return }
+        guard let token = usableToken(jwt) else { return }
+        install(token)
+    }
+
+    private func install(_ token: Token) {
         let request = pending
         pending = nil
-        cached = Token(jwt)
-        request?.complete(jwt)
+        cached = token
+        request?.complete(token.jwt)
     }
 
     func reject(_ jwt: String?, userId: String, sessionId: String, error: HightouchPushJWTError) {
         guard let jwt, error != .verificationUnavailable, owner == Key(userId, sessionId) else { return }
-        if error == .subjectMismatch {
-            mismatches.insert(mobileHash(Data(jwt.utf8)))
-        }
         // A newer setter or provider answer may have arrived while the request was in flight.
-        if cached?.jwt == jwt {
-            lastRejected = mobileHash(Data(jwt.utf8))
+        let current = cached?.jwt == jwt
+        guard current || error == .subjectMismatch else { return }
+        let fingerprint = mobileHash(Data(jwt.utf8))
+        if error == .subjectMismatch {
+            mismatches.insert(fingerprint)
+        }
+        if current {
+            lastRejected = fingerprint
             cached = nil
         }
     }
 
-    private func usable(_ jwt: String) -> Bool {
-        Self.valid(jwt) && !mismatches.contains(mobileHash(Data(jwt.utf8)))
+    private func usableToken(_ jwt: String, excluding rejectedFingerprint: String? = nil) -> Token? {
+        guard let payload = Self.validatedPayload(jwt) else { return nil }
+        if !mismatches.isEmpty || rejectedFingerprint != nil {
+            let fingerprint = mobileHash(Data(jwt.utf8))
+            guard !mismatches.contains(fingerprint), fingerprint != rejectedFingerprint else { return nil }
+        }
+        return Token(jwt, payload: payload)
     }
 
     func token(userId: String, sessionId: String, explicit: String?, delegate: HightouchPushAuthDelegate?,
@@ -126,9 +145,9 @@ final class JWTCache {
                completion: @escaping (String?) -> Void) {
         bind(userId, sessionId)
         if let explicit {
-            guard usable(explicit) else { return completion(nil) }
+            guard let token = usableToken(explicit) else { return completion(nil) }
             let waiting = pending != nil
-            set(explicit, userId: userId, sessionId: sessionId)
+            install(token)
             if waiting { return completion(explicit) }
         }
         guard let delegate, #available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *) else {
@@ -151,11 +170,12 @@ final class JWTCache {
         pending = request
         let deliver: (String?) -> Void = { [weak self, weak request, queue] answer in
             queue.async { [weak self, weak request] in
+                defer { self?.didProcessProviderAnswer?() }
                 guard let self, let request, self.pending === request else { return }
                 self.pending = nil
                 request.cancel = nil
-                if let answer, self.usable(answer), mobileHash(Data(answer.utf8)) != self.lastRejected {
-                    self.cached = Token(answer)
+                if let answer, let token = self.usableToken(answer, excluding: self.lastRejected) {
+                    self.cached = token
                 }
                 // On a failed proactive refresh, let the server decide about the original JWT.
                 request.complete(self.cached?.jwt)

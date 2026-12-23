@@ -1,20 +1,15 @@
 import Foundation
 
 /// The Hightouch region serving the app's Mobile API, independent of the events host.
-public struct HightouchMobileRegion: RawRepresentable, Hashable, Sendable {
-    public let rawValue: String
-
-    public init(rawValue: String) {
-        self.rawValue = rawValue
-    }
-
-    public static let awsUsEast1 = HightouchMobileRegion(rawValue: "aws-us-east-1")
-    public static let awsUsEast2 = HightouchMobileRegion(rawValue: "aws-us-east-2")
+/// Reject unknown configured values instead of treating a failed parse as legacy mode.
+public enum HightouchMobileRegion: String, Codable, CaseIterable, Hashable, Sendable {
+    case awsUsEast1 = "aws-us-east-1"
+    case awsUsEast2 = "aws-us-east-2"
 }
 
 struct MobileEnvironment: Codable, Equatable, Sendable {
     enum ValidationError: Error {
-        case invalidAppId, unsupportedRegion, invalidBaseURL
+        case invalidAppId, invalidBaseURL
     }
 
     let appId: String
@@ -30,7 +25,6 @@ struct MobileEnvironment: Codable, Equatable, Sendable {
         switch region {
         case .awsUsEast1: regionalHost = "api.us-east-1.hightouch.com"
         case .awsUsEast2: regionalHost = "api.us-east-2.hightouch.com"
-        default: throw ValidationError.unsupportedRegion
         }
         self.appId = uuid.uuidString.lowercased()
         self.region = region
@@ -73,14 +67,7 @@ struct MobileEnvironment: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(appId: values.decode(String.self, forKey: .appId),
-                      region: HightouchMobileRegion(rawValue: values.decode(String.self, forKey: .region)),
+                      region: values.decode(HightouchMobileRegion.self, forKey: .region),
                       override: values.decode(URL.self, forKey: .baseURL))
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(appId, forKey: .appId)
-        try values.encode(region.rawValue, forKey: .region)
-        try values.encode(baseURL, forKey: .baseURL)
     }
 }

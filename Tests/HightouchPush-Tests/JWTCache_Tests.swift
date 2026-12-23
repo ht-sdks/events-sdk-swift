@@ -60,6 +60,19 @@ final class JWTCache_Tests: XCTestCase {
         }
     }
 
+    func testOldSessionRejectionCannotEvictOrBlockSameTokenAfterSignIn() {
+        queue.sync {
+            cache.set("a.b.c", userId: "u", sessionId: "old")
+            cache.reset()
+            cache.set("a.b.c", userId: "u", sessionId: "new")
+            cache.reject("a.b.c", userId: "u", sessionId: "old", error: .subjectMismatch)
+            XCTAssertEqual(cache.current(userId: "u", sessionId: "new"), "a.b.c")
+            cache.set("a.b.other", userId: "u", sessionId: "new")
+            cache.set("a.b.c", userId: "u", sessionId: "new")
+            XCTAssertEqual(cache.current(userId: "u", sessionId: "new"), "a.b.c")
+        }
+    }
+
     private func jwt(expiresIn seconds: Int) -> String {
         let exp = Int(Date().timeIntervalSince1970) + seconds
         let payload = Data("{\"exp\":\(exp)}".utf8).base64EncodedString()
@@ -177,6 +190,7 @@ final class JWTCache_Tests: XCTestCase {
     func testResetAndExplicitTokensResolveWaitersAndFenceLateAnswers() {
         for action in ["reset", "setter", "explicit"] {
             let started = expectation(description: action)
+            let processed = expectation(description: "late answer discarded: \(action)")
             let completed = expectation(description: "both waiters: \(action)")
             completed.expectedFulfillmentCount = 2
             completed.assertForOverFulfill = true
@@ -198,6 +212,7 @@ final class JWTCache_Tests: XCTestCase {
             }
             wait(for: [started], timeout: 2)
             queue.sync {
+                cache.didProcessProviderAnswer = { processed.fulfill() }
                 switch action {
                 case "reset":
                     cache.reset()
@@ -212,8 +227,11 @@ final class JWTCache_Tests: XCTestCase {
             }
             wait(for: [completed], timeout: 2)
             reply?.resume(returning: "a.b.stale")
+            wait(for: [processed], timeout: 2)
+            queue.sync {
+                XCTAssertEqual(cache.current(userId: "u", sessionId: action), "a.b.new")
+            }
         }
-        assertNoLateWrites(session: "explicit", cleared: ["reset", "setter"])
     }
 
     func testTimeoutDoesNotWaitForProviderOrConsumeANewerRequest() {
@@ -221,42 +239,45 @@ final class JWTCache_Tests: XCTestCase {
         let started = expectation(description: "uncooperative provider started")
         let timedOut = expectation(description: "provider timed out")
         timedOut.assertForOverFulfill = true
+        let replacementStarted = expectation(description: "same provider called again")
+        let processed = expectation(description: "timed-out answer discarded")
         let completed = expectation(description: "new request completed")
-        var reply: CheckedContinuation<String?, Never>?
-        let stalled = Provider { _, _ in
+        var staleReply: CheckedContinuation<String?, Never>?
+        var newReply: CheckedContinuation<String?, Never>?
+        let provider = Provider { _, reason in
             await withCheckedContinuation {
-                reply = $0
-                started.fulfill()
+                if reason == .initial {
+                    staleReply = $0
+                    started.fulfill()
+                } else {
+                    newReply = $0
+                    replacementStarted.fulfill()
+                }
             }
         }
         queue.sync {
-            cache.token(userId: "u", sessionId: "s", explicit: nil, delegate: stalled, reason: .initial) {
+            cache.token(userId: "u", sessionId: "s", explicit: nil, delegate: provider, reason: .initial) {
                 XCTAssertNil($0)
                 timedOut.fulfill()
             }
         }
         wait(for: [started, timedOut], timeout: 2, enforceOrder: true)
-        let replacement = Provider { _, _ in "a.b.new" }
         queue.sync {
-            cache.token(userId: "u", sessionId: "s", explicit: nil, delegate: replacement, reason: .initial) {
+            cache.didProcessProviderAnswer = { processed.fulfill() }
+            cache.token(userId: "u", sessionId: "s", explicit: nil, delegate: provider, reason: .rejected(.expired)) {
                 XCTAssertEqual($0, "a.b.new")
                 completed.fulfill()
             }
-            reply?.resume(returning: "a.b.stale")
         }
+        wait(for: [replacementStarted], timeout: 2)
+        staleReply?.resume(returning: "a.b.stale")
+        wait(for: [processed], timeout: 2)
+        queue.sync {
+            cache.didProcessProviderAnswer = nil
+            XCTAssertNil(cache.current(userId: "u", sessionId: "s"))
+        }
+        newReply?.resume(returning: "a.b.new")
         wait(for: [completed], timeout: 2)
-        assertNoLateWrites(session: "s")
-    }
-
-    private func assertNoLateWrites(session: String, cleared: [String] = []) {
-        let checked = expectation(description: "late provider replies discarded")
-        queue.asyncAfter(deadline: .now() + 0.1) { [cache] in
-            XCTAssertEqual(cache.current(userId: "u", sessionId: session), "a.b.new")
-            for previous in cleared {
-                XCTAssertNil(cache.current(userId: "u", sessionId: previous))
-            }
-            checked.fulfill()
-        }
-        wait(for: [checked], timeout: 2)
+        queue.sync { XCTAssertEqual(cache.current(userId: "u", sessionId: "s"), "a.b.new") }
     }
 }

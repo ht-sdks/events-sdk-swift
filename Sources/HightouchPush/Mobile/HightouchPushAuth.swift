@@ -23,7 +23,7 @@ public enum HightouchPushInstallationResetReason: Equatable, Sendable {
 }
 
 /// A failure or warning for one operation. This does not indicate the app's verification policy.
-public struct HightouchPushAuthFailure: Equatable, Sendable {
+public struct HightouchPushAuthNotice: Equatable, Sendable {
     public enum Operation: Equatable, Sendable {
         case link
         case subscriptionRead
@@ -43,22 +43,18 @@ public struct HightouchPushAuthFailure: Equatable, Sendable {
     public let deviceIsLinkPending: Bool
 }
 
-/// Supplies authentication for push and observes changes to the installation.
+/// Supplies JWTs for push and receives authentication notices.
 /// The config holds this delegate weakly. Keep a strong reference in your app.
 public protocol HightouchPushAuthDelegate: AnyObject {
     /// Fetch a JWT from your backend for this exact user ID, or return `nil` if unavailable.
-    /// This can run off the main thread. The SDK stops waiting after 10 seconds and ignores
-    /// late replies, including replies for a session that has ended.
+    /// Calls can run off the main thread and overlap each other and main-queue callbacks.
+    /// Protect shared mutable state. Cancellation is cooperative: the SDK stops waiting
+    /// after 10 seconds or when the session ends and ignores late replies.
     @available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
     func hightouchPushJWT(forUserId userId: String, reason: HightouchPushJWTRequestReason) async -> String?
 
     /// Called on the main queue. Check the disposition before deciding how to recover.
-    func hightouchPush(didFailAuthentication failure: HightouchPushAuthFailure)
-
-    /// A new installation starts as a guest. Identify the signed-in user again if appropriate.
-    func hightouchPushDidResetInstallation(reason: HightouchPushInstallationResetReason)
-
-    func hightouchPush(didUpdateDataDeletionStatus status: HightouchPushDataDeletionStatus)
+    func hightouchPush(didReceiveAuthenticationNotice notice: HightouchPushAuthNotice)
 }
 
 public extension HightouchPushAuthDelegate {
@@ -67,7 +63,20 @@ public extension HightouchPushAuthDelegate {
         nil
     }
 
-    func hightouchPush(didFailAuthentication failure: HightouchPushAuthFailure) {}
+    func hightouchPush(didReceiveAuthenticationNotice notice: HightouchPushAuthNotice) {}
+}
+
+/// Observes installation changes on the main queue.
+/// The config holds this observer weakly. Keep a strong reference in your app.
+public protocol HightouchPushInstallationObserver: AnyObject {
+    /// A new installation starts as a guest. Identify the signed-in user again if appropriate.
+    func hightouchPushDidResetInstallation(reason: HightouchPushInstallationResetReason)
+
+    /// Called when the status of a data deletion request changes.
+    func hightouchPush(didUpdateDataDeletionStatus status: HightouchPushDataDeletionStatus)
+}
+
+public extension HightouchPushInstallationObserver {
     func hightouchPushDidResetInstallation(reason: HightouchPushInstallationResetReason) {}
     func hightouchPush(didUpdateDataDeletionStatus status: HightouchPushDataDeletionStatus) {}
 }

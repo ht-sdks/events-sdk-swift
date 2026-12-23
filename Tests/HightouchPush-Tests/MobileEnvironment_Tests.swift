@@ -19,6 +19,7 @@ final class MobileEnvironment_Tests: XCTestCase {
     }
 
     func testRegionalURLsAndAccountKey() throws {
+        XCTAssertEqual(HightouchMobileRegion.allCases, [.awsUsEast1, .awsUsEast2])
         let east1 = try MobileEnvironment(appId: appId.uppercased(), region: .awsUsEast1)
         let east2 = try MobileEnvironment(appId: appId, region: .awsUsEast2)
         XCTAssertEqual(east1.appId, appId)
@@ -43,17 +44,25 @@ final class MobileEnvironment_Tests: XCTestCase {
             XCTAssertEqual(qa.baseURL.absoluteString, base)
             XCTAssertNotEqual(qa.key, production.key)
             let encoded = try JSONEncoder().encode(qa)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: encoded),
+                           ["appId": appId, "region": "aws-us-east-1", "baseURL": base])
             XCTAssertEqual(try JSONDecoder().decode(MobileEnvironment.self, from: encoded), qa)
         }
     }
 
-    func testInvalidAppOrRegionCannotBeRescuedByOverride() {
+    func testInvalidAppCannotBeRescuedByOverride() {
         let url = URL(string: "https://qa.hightouch.dev/v1/mobile")!
         for id in ["", "not-an-id", " \(appId)", "\(appId)\n", appId.replacingOccurrences(of: "-", with: "")] {
             XCTAssertThrowsError(try MobileEnvironment(appId: id, region: .awsUsEast1, override: url))
         }
+    }
+
+    func testUnknownRegionsFailParsingAndStoredEnvironmentDecoding() throws {
         for region in ["", "us-east-1", "aws-us-west-1", "AWS-US-EAST-1"] {
-            XCTAssertThrowsError(try MobileEnvironment(appId: appId, region: .init(rawValue: region), override: url))
+            XCTAssertNil(HightouchMobileRegion(rawValue: region))
+            let stored = ["appId": appId, "region": region, "baseURL": "https://qa.hightouch.dev/v1/mobile"]
+            let data = try JSONEncoder().encode(stored)
+            XCTAssertThrowsError(try JSONDecoder().decode(MobileEnvironment.self, from: data))
         }
     }
 
