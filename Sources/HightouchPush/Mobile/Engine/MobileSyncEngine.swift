@@ -57,6 +57,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var waiters = [Completion]()
     var task: MobileCancellable?
     var flight: String?
+    var flightConsent: ((MobileResponse) -> Void)?
     var timer: String?
     var authRequest: String?
     var triedLinkJWTs = Set<String>()
@@ -71,6 +72,9 @@ final class MobileSyncEngine: @unchecked Sendable {
     var configurationBlocked = false
     var requestedToken = false
     var blockedProbe = false
+    var pendingConsent = [ConsentWork]()
+    var consentEpoch = 0
+    let consent = ConsentCoordinator()
     lazy var cache = JWTCache(queue: queue, now: runtime.now)
     private let lock = NSLock()
     private var published = View()
@@ -349,6 +353,9 @@ final class MobileSyncEngine: @unchecked Sendable {
         timer = nil
         if let task { DispatchQueue.global().async { task.cancel() } }
         task = nil
+        let completion = flightConsent
+        flightConsent = nil
+        completion?(.ambiguous)
     }
 
     func resetAuth(clearCache: Bool = true) {
@@ -358,6 +365,9 @@ final class MobileSyncEngine: @unchecked Sendable {
             refreshed = false
             recoveredSession = nil
         }
+        consentEpoch += 1
+        consent.invalidate()
+        pendingConsent.removeAll()
         cache.reset(keepingTokens: !clearCache)
         settle(.superseded)
     }

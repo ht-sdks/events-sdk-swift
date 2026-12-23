@@ -48,6 +48,24 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertEqual(engine.view.record?.authBlock, .missing)
     }
 
+    func testParkedLinkAllowsUnsubscribeTokenRotationAndLogout() throws {
+        try park()
+        let saved = expectation(description: "unsubscribe without link")
+        let request = ConsentRequest.profileWrite(profileId: "A", topicId: mobileID(),
+                                     status: .unsubscribed, version: .init(external: "v1"), jwt: nil)
+        engine.submit(request) { result in
+            XCTAssertEqual(result, .savedUnverified(warning: nil))
+            saved.fulfill()
+        }
+        try answer(.profileWrite, .success(.init(outcome: .accepted, warning: nil, payload: .acceptedBlind)))
+        wait(for: [saved], timeout: 3)
+        engine.observe("aabbcc", fromOS: true)
+        try answer(.token)
+        engine.logout()
+        try answer(.logout)
+        XCTAssertNotNil(engine.view.record?.guestVersion)
+    }
+
     func testParkedLinkCannotStarveWipe() throws {
         try park()
         engine.logout(wipe: true)
@@ -386,6 +404,25 @@ final class MobileAuthFlow_Tests: XCTestCase {
         XCTAssertEqual(retry.jwt, "new.payload.signature")
         XCTAssertEqual(retry.fields["userId"] as? String, " A ")
         XCTAssertEqual(engine.view.record?.confirmed?.verified, true)
+    }
+
+    func testConsentJWTRefreshPreservesVersionAndChoice() throws {
+        let provider = Provider()
+        host.delegate = { provider }
+        engine.configure(environment, host: host)
+        let saved = expectation(description: "saved after refresh")
+        let choice = ConsentRequest.profileWrite(profileId: "A", topicId: mobileID(),
+                                    status: .unsubscribed, version: .init(external: "screen-version"), jwt: jwt)
+        engine.submit(choice) { result in
+            XCTAssertEqual(result, .savedUnverified(warning: nil))
+            saved.fulfill()
+        }
+        let first = try answer(.profileWrite, .failure(code: "jwt_expired", status: 401, retryAfter: nil))
+        let retry = try answer(.profileWrite, .success(.init(outcome: .accepted, warning: nil, payload: .acceptedBlind)))
+        XCTAssertEqual(first.request.body, retry.request.body)
+        XCTAssertEqual(retry.jwt, "new.payload.signature")
+        XCTAssertEqual(retry.fields["expectedConsentVersion"] as? String, "screen-version")
+        wait(for: [saved], timeout: 3)
     }
 
     func testWarningIsAcceptedAndDelegateGetsDispositionOnMain() throws {
