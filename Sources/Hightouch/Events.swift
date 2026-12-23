@@ -73,16 +73,15 @@ extension Analytics {
         }
     }
 
-    /// Associate a user with their unique ID and record traits about them.
+    /// Identify a user with an empty traits object. This replaces cached traits
+    /// even for the same user and preserves the anonymous ID.
     /// - Parameters:
     ///   - userId: A database ID for this user.
     ///     For more information on how we generate the UUID and Apple's policies on IDs, see
     ///     https://segment.io/libraries/ios#ids
     /// In the case when user logs out, make sure to call ``reset()`` to clear user's identity info.
     public func identify(userId: String) {
-        let event = IdentifyEvent(userId: userId, traits: nil)
-        store.dispatch(action: UserInfo.SetUserIdAction(userId: userId))
-        process(incomingEvent: event)
+        identify(userId: userId, traits: [:])
     }
     
     public func screen<P: Codable>(title: String, category: String? = nil, properties: P?) {
@@ -333,7 +332,8 @@ extension Analytics {
         }
     }
 
-    /// Associate a user with their unique ID and record traits about them.
+    /// Identify a user with an empty traits object. This replaces cached traits
+    /// even for the same user and preserves the anonymous ID.
     /// - Parameters:
     ///   - userId: A database ID for this user.
     ///     For more information on how we generate the UUID and Apple's policies on IDs, see
@@ -341,9 +341,7 @@ extension Analytics {
     ///   - enrichments: Enrichments to be applied to this specific event only, or `nil` for none.
     /// In the case when user logs out, make sure to call ``reset()`` to clear user's identity info.
     public func identify(userId: String, enrichments: [EnrichmentClosure]?) {
-        let event = IdentifyEvent(userId: userId, traits: nil)
-        store.dispatch(action: UserInfo.SetUserIdAction(userId: userId))
-        process(incomingEvent: event, enrichments: enrichments)
+        identify(userId: userId, traits: [:], enrichments: enrichments)
     }
 
     /// Associate a user with their unique ID and record traits about them.

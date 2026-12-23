@@ -71,6 +71,16 @@ class ObjC_Tests: XCTestCase {
         XCTAssertTrue(userId == "testPerson")
     }
     
+    func testIdOnlyIdentifyUsesEmptyTraits() {
+        let analytics = Analytics(configuration: Configuration(writeKey: UUID().uuidString).autoAddSegmentDestination(false))
+        defer { analytics.storage.hardReset(doYouKnowHowToUseThis: true) }
+        let objc = ObjCAnalytics(wrapping: analytics)
+        objc.identify(userId: "A", traits: ["plan": "pro"])
+        objc.identify(userId: "B")
+        XCTAssertEqual(objc.userId, "B")
+        XCTAssertEqual(objc.traits()?.isEmpty, true)
+    }
+
     func testTraitsAndUserIdOptionality() {
         let config = ObjCConfiguration(writeKey: "WRITE_KEY")
         let analytics = ObjCAnalytics(configuration: config)

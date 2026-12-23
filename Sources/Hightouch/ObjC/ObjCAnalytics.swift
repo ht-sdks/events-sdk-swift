@@ -52,7 +52,7 @@ extension ObjCAnalytics {
     /// In the case when user logs out, make sure to call ``reset()`` to clear user's identity info.
     @objc(identify:)
     public func identify(userId: String) {
-        identify(userId: userId, traits: nil)
+        analytics.identify(userId: userId)
     }
 
     /// Associate a user with their unique ID and record traits about them.
