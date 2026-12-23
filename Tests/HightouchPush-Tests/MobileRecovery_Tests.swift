@@ -138,6 +138,56 @@ final class MobileRecovery_Tests: XCTestCase {
         XCTAssertFalse(f.inFlight)
     }
 
+    func testLogoutAndWipeSurviveFailedRecordReplacementWithoutHostReplay() throws {
+        for wipe in [false, true] {
+            let f = try RecoveryFixture()
+            let device = try f.register(linked: true)
+            f.inputs.collection = false
+            f.engine.stop()
+            var runtime = f.makeRuntime()
+            let protect = runtime.records.protect
+            var fail = false
+            runtime.records.protect = { url in
+                if fail { throw CocoaError(.fileWriteNoPermission) }
+                try protect(url)
+            }
+            f.engine = MobileSyncEngine(runtime: runtime, host: f.host)
+            f.engine.configure(f.environment, host: f.host)
+            fail = true
+            f.engine.logout(wipe: wipe)
+            XCTAssertEqual(f.engine.view.unavailable, .credentialStorage)
+            XCTAssertFalse(f.server.hasPending)
+
+            // Restart without issuing the command a second time.
+            f.launch()
+            XCTAssertNil(f.record?.session)
+            XCTAssertEqual(f.record?.wipe, wipe)
+            try f.answer(wipe ? .wipe : .logout)
+            XCTAssertNil(f.server.devices[device]?.user)
+            XCTAssertEqual(f.server.devices[device] == nil, wipe)
+            XCTAssertEqual(f.record?.deletion, wipe ? .confirmed : .notRequested)
+            f.launch()
+            XCTAssertNil(f.record?.session)
+            XCTAssertFalse(f.inFlight)
+            XCTAssertEqual(f.operations.filter { $0 == .wipe || $0 == .logout }.count, 1)
+        }
+    }
+
+    func testFailedSafetyWritesKeepWipeAcrossRepeatedLogout() throws {
+        let f = try RecoveryFixture()
+        let device = try f.register(linked: true)
+        f.inputs.crashAt = f.inputs.boundary + 1
+        f.engine.logout()
+        f.engine.logout(wipe: true)
+        f.engine.logout()
+        XCTAssertEqual(try f.records.load()?.wipe, true)
+        try f.recover()
+        try f.answer(.wipe)
+        XCTAssertNil(f.server.devices[device])
+        XCTAssertEqual(f.record?.deletion, .confirmed)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.directory.path), ["mobile-index.json"])
+    }
+
     func testTimedOutLinkCannotReplayAfterLogout() throws {
         let f = try RecoveryFixture()
         let id = try f.register()

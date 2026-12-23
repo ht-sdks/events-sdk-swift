@@ -110,6 +110,12 @@ struct MobileRecord: Codable {
            inFlight?.operation != .wipe { inFlight = nil }
     }
 
+    mutating func applySafety(_ operation: MobileOperation) {
+        if operation == .wipe { beginWipe() }
+        else { setSession(nil) }
+        failures[operation] = nil
+    }
+
     mutating func beginWipe() {
         setSession(nil)
         if !wipe {

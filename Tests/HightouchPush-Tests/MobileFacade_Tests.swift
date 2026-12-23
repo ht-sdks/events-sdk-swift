@@ -150,6 +150,29 @@ final class MobileFacade_Tests: XCTestCase {
         XCTAssertEqual(HightouchPush.dataDeletionStatus, .confirmed)
     }
 
+    func testFailedSafetyStorageReportsUnavailableAndRetriesOnWake() throws {
+        var locked = false
+        HightouchPush.testingRuntime?.records = MobileRecordStore { [directory] in
+            if locked { throw CocoaError(.fileWriteNoPermission) }
+            return directory
+        }
+        HightouchPush.initialize(analytics: analytics, config: config)
+        HightouchPush.identify(userId: "A")
+        HightouchPush.register(token: Data([0xab, 0xcd]))
+        try answer(.register)
+        try answer(.link)
+
+        locked = true
+        HightouchPush.wipeData()
+        XCTAssertEqual(HightouchPush.dataDeletionStatus, .unavailable(.credentialStorage))
+        XCTAssertNil(analytics.userId)
+        XCTAssertFalse(server.hasPending)
+        locked = false
+        engine.trigger()
+        try answer(.wipe)
+        XCTAssertEqual(HightouchPush.dataDeletionStatus, .confirmed)
+    }
+
     func testNoTokenEventsAndNoSecretsOnAnalyticsOrDiagnostics() throws {
         HightouchPush.initialize(analytics: analytics, config: config)
         HightouchPush.register(token: Data([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22]))

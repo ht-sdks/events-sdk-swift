@@ -52,24 +52,59 @@ struct MobileRecordStore {
         try boundary(true)
     }
 
+    // If staging a replacement fails, rename the already protected record in place.
+    // Its name records the command without allocating another copy or losing the
+    // installation and any evidence we need to cancel a pending registration.
+    func preserveSafety(_ operation: MobileOperation) throws {
+        let root = try directory()
+        let index = root.appendingPathComponent("mobile-index.json")
+        let logout = root.appendingPathComponent("mobile-logout.json")
+        let wipe = root.appendingPathComponent("mobile-wipe.json")
+        let destination = operation == .wipe ? wipe : logout
+        if rename(index.path, destination.path) == 0 { return }
+        guard errno == ENOENT else { throw CocoaError(.fileWriteUnknown) }
+        // Repeated calls can promote a logout to a wipe, never downgrade a wipe.
+        if operation == .wipe, rename(logout.path, wipe.path) == 0 { return }
+        if access(wipe.path, F_OK) == 0 || (operation == .logout && access(logout.path, F_OK) == 0) { return }
+        throw CocoaError(.fileWriteUnknown)
+    }
+
+    // A successful replacement wins even if the process exited before cleanup.
+    func clearSafetyFiles() throws {
+        let root = try directory()
+        for operation in [MobileOperation.wipe, .logout] {
+            let file = root.appendingPathComponent("mobile-\(operation.rawValue).json")
+            if unlink(file.path) != 0 && errno != ENOENT { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+
+    private func readIndex() throws -> (Data, MobileOperation?)? {
+        let root = try directory()
+        for operation in [nil, MobileOperation.wipe, .logout] {
+            let file = root.appendingPathComponent("mobile-\(operation?.rawValue ?? "index").json")
+            do { return (try Data(contentsOf: file), operation) }
+            catch CocoaError.fileReadNoSuchFile { continue }
+        }
+        return nil
+    }
+
     func load() throws -> MobileRecord? {
-        do {
-            let data = try Data(contentsOf: path("index"))
-            let decoder = JSONDecoder()
-            var record = try decoder.decode(MobileRecord.self, from: data)
-            // Older builds keyed these failures by a second installation UUID.
-            // Keep matching blocks and conflict counts without reviving stale inputs.
-            struct LegacyMarker: Decodable { let generation: String }
-            if !record.failures.isEmpty, let old = try? decoder.decode(LegacyMarker.self, from: data) {
-                for op in [MobileOperation.state, .logout, .wipe] {
-                    guard let failure = record.failures[op],
-                          failure.input == MobileScheduler.fingerprint(op, input: old.generation) else { continue }
-                    record.failures[op] = .init(input: MobileScheduler.fingerprint(op, input: record.deviceId),
-                                                conflicts: failure.conflicts, blocked: failure.blocked)
-                }
+        guard let (data, safety) = try readIndex() else { return nil }
+        let decoder = JSONDecoder()
+        var record = try decoder.decode(MobileRecord.self, from: data)
+        // Older builds keyed these failures by a second installation UUID.
+        // Keep matching blocks and conflict counts without reviving stale inputs.
+        struct LegacyMarker: Decodable { let generation: String }
+        if !record.failures.isEmpty, let old = try? decoder.decode(LegacyMarker.self, from: data) {
+            for op in [MobileOperation.state, .logout, .wipe] {
+                guard let failure = record.failures[op],
+                      failure.input == MobileScheduler.fingerprint(op, input: old.generation) else { continue }
+                record.failures[op] = .init(input: MobileScheduler.fingerprint(op, input: record.deviceId),
+                                            conflicts: failure.conflicts, blocked: failure.blocked)
             }
-            return record
-        } catch CocoaError.fileReadNoSuchFile { return nil }
+        }
+        if let safety { record.applySafety(safety) }
+        return record
     }
 
     /// Only malformed bytes enter recovery. A locked file or Keychain is not
@@ -83,7 +118,7 @@ struct MobileRecordStore {
         }
         catch is DecodingError, is MobileEnvironment.ValidationError {
             struct Header: Decodable { var active: MobileEnvironment?; var environment: MobileEnvironment? }
-            let data = try Data(contentsOf: path("index"))
+            guard let (data, safety) = try readIndex() else { return nil }
             let header = try? JSONDecoder().decode(Header.self, from: data)
             guard let env = header?.active ?? header?.environment ?? target,
                   let credential = try credentials.read(env.key) else { return nil }
@@ -92,6 +127,7 @@ struct MobileRecordStore {
             // before the first read must still revoke it.
             guest.registrationSent = Date()
             guest.stateProbe = .recovery
+            if safety == .wipe { guest.beginWipe() }
             var source = data
             if header?.active != nil {
                 do { source = try Data(contentsOf: path(env.key)) }
