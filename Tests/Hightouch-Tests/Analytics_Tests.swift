@@ -243,6 +243,56 @@ final class Analytics_Tests: XCTestCase {
         XCTAssertTrue(traits?["email"] as? String == "blah@blah.com")
     }
     
+    func testIdOnlyIdentifyReplacesTraitsForSameAndDifferentUsers() throws {
+        let analytics = Analytics(configuration: Configuration(writeKey: UUID().uuidString).autoAddSegmentDestination(false))
+        defer { analytics.storage.hardReset(doYouKnowHowToUseThis: true) }
+        let output = OutputReaderPlugin()
+        analytics.add(plugin: output)
+        waitUntilStarted(analytics: analytics)
+        let anonymousId = analytics.anonymousId
+
+        for userId in ["A", "B"] {
+            analytics.identify(userId: "A", traits: ["plan": "pro"])
+            XCTAssertEqual(analytics.traits()?["plan"] as? String, "pro")
+            analytics.identify(userId: userId)
+            XCTAssertEqual(analytics.userId, userId)
+            XCTAssertEqual(analytics.anonymousId, anonymousId)
+            XCTAssertEqual(analytics.traits()?.isEmpty, true)
+            let event = try XCTUnwrap(output.lastEvent as? IdentifyEvent)
+            XCTAssertEqual(event.userId, userId)
+            XCTAssertEqual(event.anonymousId, anonymousId)
+            let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any]
+            XCTAssertEqual((payload?["traits"] as? [String: Any])?.isEmpty, true)
+        }
+
+        // Storage subscribes to identity changes on the main queue.
+        let saved = expectation(description: "Identity writes completed")
+        DispatchQueue.main.async { saved.fulfill() }
+        wait(for: [saved], timeout: 2)
+        let restored = UserInfo.defaultState(from: analytics.storage)
+        XCTAssertEqual(restored.userId, "B")
+        XCTAssertEqual(restored.anonymousId, anonymousId)
+        XCTAssertEqual(restored.traits, .object([:]))
+    }
+
+    func testIdOnlyIdentifyWithEnrichmentsReplacesTraits() throws {
+        let analytics = Analytics(configuration: Configuration(writeKey: UUID().uuidString).autoAddSegmentDestination(false))
+        defer { analytics.storage.hardReset(doYouKnowHowToUseThis: true) }
+        let output = OutputReaderPlugin()
+        analytics.add(plugin: output)
+        waitUntilStarted(analytics: analytics)
+        analytics.identify(userId: "A", traits: ["plan": "pro"])
+        var calls = 0
+        analytics.identify(userId: "B", enrichments: [{ event in
+            calls += 1
+            return event
+        }])
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(analytics.traits()?.isEmpty, true)
+        let event = try XCTUnwrap(output.lastEvent as? IdentifyEvent)
+        XCTAssertEqual(event.traits, .object([:]))
+    }
+
     func testUserIdAndTraitsPersistCorrectly() {
         let analytics = Analytics(configuration: Configuration(writeKey: "test"))
         let outputReader = OutputReaderPlugin()
