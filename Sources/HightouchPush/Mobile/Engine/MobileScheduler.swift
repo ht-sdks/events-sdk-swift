@@ -62,6 +62,22 @@ struct MobileGate {
     let enabled: Bool
     let collection: Bool
     var open: Bool { enabled && collection }
+
+    // An enabled sign-in detaches the previous profile with its link intent.
+    // Recheck collection on every wake, including while that intent is rate limited.
+    func requiresLogout(_ r: MobileRecord) -> Bool {
+        r.unlinking || (!collection && r.previousAssociation == true)
+    }
+
+    func allows(_ op: MobileOperation, _ r: MobileRecord) -> Bool {
+        guard enabled else { return false }
+        if collection { return true }
+        switch op {
+        case .logout, .wipe: return true
+        case .state: return r.wipe || requiresLogout(r) || r.stateProbe == .unsubscribe
+        default: return false
+        }
+    }
 }
 
 struct MobileScheduler {
@@ -98,8 +114,9 @@ struct MobileScheduler {
     }
 
     func next(_ r: MobileRecord) -> Action {
+        let logout = gate.requiresLogout(r)
         func ready(_ op: MobileOperation) -> Bool {
-            let safety = r.wipe || r.unlinking || r.stateProbe == .unsubscribe
+            let safety = r.wipe || logout || r.stateProbe == .unsubscribe
             if let failure = r.failures[op], failure.blocked != nil, failure.input == fingerprint(op, r) { return false }
             return (safety || !parked.contains(op)) && RetryPolicy.remaining(until: r.floors[.pool(op)], now: now) == 0
         }
@@ -108,21 +125,25 @@ struct MobileScheduler {
         if r.wipe && (r.retired || (r.snapshot == nil && r.registrationSent == nil)) { return .finishWipe }
         guard !r.retired else { return .idle }
         if r.wipe && r.stateProbe == nil { return send(.wipe) }
-        if !r.wipe && !r.unlinking && r.stateProbe != .unsubscribe && (!gate.collection || configurationBlocked) {
+        if !r.wipe && !logout && r.stateProbe != .unsubscribe && (!gate.collection || configurationBlocked) {
             return .idle
+        }
+        // Token writes cannot change the link version used to detach the old profile.
+        if logout, r.inFlight?.operation == .token, r.stateProbe == nil, r.snapshot?.linkState == .linked {
+            return send(.logout)
         }
         if r.stateProbe != nil || (r.inFlight != nil && retryKey != r.inFlight?.key) {
             return ready(.state) ? .probe : .idle
         }
         if let write = r.inFlight {
             if write.operation == .register && !canRepeat(write, r) {
-                if !r.unlinking && r.observed?.launch != launch { return .idle }
+                if !logout && r.observed?.launch != launch { return .idle }
                 return ready(.state) ? .probe : .idle
             }
             if write.operation == .intent && write.sessionId != r.session?.id { return send(.logout) }
             if write.operation == .logout { return send(.logout) }
         }
-        if r.unlinking && r.snapshot != nil { return send(.logout) }
+        if logout && r.snapshot != nil { return send(.logout) }
         guard gate.collection, !configurationBlocked else { return .idle }
         let fresh = r.observed?.launch == launch
         guard r.snapshot != nil else { return fresh ? send(.register) : .idle }

@@ -48,6 +48,8 @@ struct MobileRecord: Codable {
     let deviceId: String
     var state = State.unconfirmed
     var session: MobileSession?
+    // Keep the previous association until a guest snapshot or the new session's intent is confirmed.
+    var previousAssociation: Bool?
     var observed: Token?
     var deletion = HightouchPushDataDeletionStatus.notRequested
     var wipe = false
@@ -73,7 +75,11 @@ struct MobileRecord: Codable {
     var retired: Bool { state == .revoked || state == .invalidated }
     var confirmed: Owned? { link?.sessionId == session?.id ? link : nil }
     var unlinking: Bool {
-        guard session == nil, !wipe, !retired else { return false }
+        guard !wipe, !retired else { return false }
+        if inFlight?.operation == .logout { return true }
+        return session == nil && mayHaveAssociation
+    }
+    private var mayHaveAssociation: Bool {
         if let snapshot, snapshot.linkState != .guest { return true }
         switch inFlight?.operation {
         case .register: return inFlight?.sessionId != nil
@@ -100,6 +106,7 @@ struct MobileRecord: Codable {
     }
 
     mutating func setSession(_ user: MobileSession?) {
+        previousAssociation = user != nil && mayHaveAssociation ? true : nil
         session = user
         authBlock = nil
         link = nil
@@ -107,7 +114,11 @@ struct MobileRecord: Codable {
         // A DELETE at a known non-guest version fences even an outstanding
         // link. A guest hold or first registration, however, needs evidence.
         if user == nil, snapshot != nil, snapshot?.linkState != .guest,
-           inFlight?.operation != .wipe { inFlight = nil }
+           inFlight?.operation != .wipe, inFlight?.operation != .logout { inFlight = nil }
+    }
+
+    mutating func reconcilePreviousAssociation() {
+        if !mayHaveAssociation || intent != nil || confirmed != nil { previousAssociation = nil }
     }
 
     mutating func beginWipe() {
@@ -126,6 +137,8 @@ struct MobileRecord: Codable {
     mutating func accept(_ next: MobileSnapshot, receipt: String?, now: Date) {
         guard next.deviceId == deviceId else { return }
         if next.stateSeq > (snapshot?.stateSeq ?? 0) {
+            // A rejected logout only applies to the link version it tried to remove.
+            if snapshot?.linkVersion != next.linkVersion { failures[.logout] = nil }
             snapshot = next
             if next.linkState != .linked || link?.key != next.linkRequestId { link = nil }
             if next.linkState != .linkPending || intent?.key != next.intentRequestId { intent = nil }

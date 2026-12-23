@@ -5,14 +5,15 @@ extension MobileSyncEngine {
         guard let r = record else { return }
         let code = MobileFailureCode(rawValue: rawCode)
         let authError = HightouchPushJWTError(rawValue: rawCode)
-        let key = scheduler.fingerprint(op, r)
+        let plan = scheduler
+        let key = plan.fingerprint(op, r)
         let uncertainSignIn = retry && op == .register && r.inFlight?.sessionId != nil
         if code == .unsupportedRegion || code == .mobileNotEnabled {
             report(rawCode)
             // A push app's registration method is immutable. Only outstanding
             // cleanup can justify a retry without a new launch or environment.
             configurationBlocked = true
-            if r.wipe || r.unlinking || r.stateProbe == .unsubscribe {
+            if r.wipe || plan.gate.requiresLogout(r) || r.stateProbe == .unsubscribe {
                 backoff(uncertainSignIn ? .state : op, after: max(60, after ?? 0))
             }
             if op == .logout { retryKey = r.inFlight?.key }
@@ -45,11 +46,11 @@ extension MobileSyncEngine {
                 if let write = r.inFlight, write.operation == .register {
                     // A 401 can precede commit. Never forget the registration's
                     // intent or claim its address on the strength of a cache.
-                    if !(0..<600).contains(runtime.now().timeIntervalSince(write.at)) && !scheduler.canRepeat(write, r) {
+                    if !(0..<600).contains(plan.now.timeIntervalSince(write.at)) && !plan.canRepeat(write, r) {
                         record?.inFlight = nil
                     } else {
                         retryKey = write.key
-                        if !scheduler.canRepeat(write, r) && (r.unlinking || r.observed?.launch == runtime.launch) {
+                        if !plan.canRepeat(write, r) && (plan.gate.requiresLogout(r) || r.observed?.launch == runtime.launch) {
                             backoff(.state)
                         }
                     }
@@ -86,7 +87,7 @@ extension MobileSyncEngine {
                 report(rawCode)
             }
             if count >= (code == .idempotencyConflict ? 2 : 3) {
-                if r.unlinking || r.wipe { backoff(.state) }
+                if plan.gate.requiresLogout(r) || r.wipe { backoff(.state) }
                 else { return block(op, rawCode) }
             }
         } else if status == 400, op == .register || op == .token, r.omitMetadata != key {

@@ -75,6 +75,19 @@ final class MobileConsentGate_Tests: XCTestCase {
         XCTAssertEqual(f.operations.filter { $0 == .profileRead }.count, 1)
     }
 
+    func testUnsubscribeCompletesWhenSwitchLogoutIsBlocked() throws {
+        let f = try RecoveryFixture()
+        try f.register(linked: true)
+        f.inputs.collection = false
+        f.engine.identify("B")
+        try f.answer(.logout, with: .failure(code: "invalid_request", status: 400, retryAfter: nil))
+
+        let unsubscribe = ConsentRequest.profileWrite(profileId: "B", topicId: topic,
+                                         status: .unsubscribed, version: .init(external: "v1"), jwt: nil)
+        XCTAssertEqual(try submit(f, unsubscribe), .deferred("unlinking"))
+        XCTAssertFalse(f.server.hasPending)
+    }
+
     func testLostCredentialSupersedesUnsentProfileWriteBeforeReservingConsent() throws {
         let f = try RecoveryFixture()
         try f.register()
