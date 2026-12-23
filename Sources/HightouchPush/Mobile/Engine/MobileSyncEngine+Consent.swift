@@ -12,7 +12,7 @@ extension MobileSyncEngine {
         var token: String?
         var refreshed = false
 
-        var authSession: String { context.sessionId ?? context.generation }
+        var authSession: String { context.sessionId ?? context.deviceId }
         var authOperation: HightouchPushAuthNotice.Operation {
             request.operation == .profileRead ? .subscriptionRead : .subscriptionUpdate
         }
@@ -31,7 +31,7 @@ extension MobileSyncEngine {
             if let jwt = request.jwt, !JWTCache.valid(jwt) { return completion(.authenticationFailed(.invalid)) }
             guard let r = self.record else { return completion(.unavailable(.mobileAPINotConfigured)) }
             let context = ConsentContext(environmentKey: r.environment.key, sessionId: r.session?.id,
-                                         generation: r.generation, deviceId: r.deviceId,
+                                         deviceId: r.deviceId,
                                          guestLinkVersion: r.guestVersion, now: self.runtime.now())
             // An unrelated profile's JWT must not be available to a later call.
             let shared = request.profileId.map { r.session?.matches($0) == true } ?? false
@@ -96,7 +96,7 @@ extension MobileSyncEngine {
     }
 
     private func enqueue(_ work: ConsentWork) {
-        guard record?.generation == work.context.generation, record?.session?.id == work.context.sessionId,
+        guard record?.deviceId == work.context.deviceId, record?.session?.id == work.context.sessionId,
               record?.wipe == false, record?.unlinking == false else {
             // A probe can discover a pending unlink without invalidating the consent queue.
             return work.complete(consentRejection(work, gate: host.gate())

@@ -26,9 +26,9 @@ final class ConsentCoordinator_Tests: XCTestCase {
     private var sent: [MobileRequest] = []
     private var tokens: [String?] = []
 
-    private func context(environment: String = "app", session: String? = "login", generation: String = "install",
+    private func context(environment: String = "app", session: String? = "login", deviceId: String? = nil,
                          link: Int? = nil, seconds: TimeInterval = 0) -> ConsentContext {
-        ConsentContext(environmentKey: environment, sessionId: session, generation: generation, deviceId: device,
+        ConsentContext(environmentKey: environment, sessionId: session, deviceId: deviceId ?? device,
                        guestLinkVersion: link, now: Date(timeIntervalSince1970: seconds))
     }
 
@@ -106,7 +106,7 @@ final class ConsentCoordinator_Tests: XCTestCase {
         XCTAssertEqual(sent.map(\.operation), [.profileRead, .profileWrite])
     }
 
-    func testVersionBindsExactUTF8TopicEnvironmentSessionGenerationAndAge() {
+    func testVersionBindsExactUTF8TopicEnvironmentSessionDeviceAndAge() {
         guard case .loaded(let displayed) = run(read("é"), preference("version")) else { return XCTFail() }
         let version = displayed.choice.version
         let choice = write(version, pkid: "é")
@@ -114,7 +114,7 @@ final class ConsentCoordinator_Tests: XCTestCase {
         XCTAssertEqual(run(write(version, pkid: "é", topicId: device)), .needsVersion(.mismatched))
         XCTAssertEqual(run(choice, in: context(environment: "other")), .needsVersion(.mismatched))
         XCTAssertEqual(run(choice, in: context(session: "new login")), .needsVersion(.mismatched))
-        XCTAssertEqual(run(choice, in: context(generation: "new install")), .needsVersion(.mismatched))
+        XCTAssertEqual(run(choice, in: context(deviceId: mobileID())), .needsVersion(.mismatched))
         XCTAssertEqual(run(guest(version), in: context(session: nil, link: 0)), .needsVersion(.mismatched))
         XCTAssertEqual(run(choice, in: context(seconds: 86_400)), .needsVersion(.expired))
         coordinator.invalidate()
@@ -145,6 +145,7 @@ final class ConsentCoordinator_Tests: XCTestCase {
         XCTAssertEqual(initial.status, .subscribed)
         XCTAssertEqual(initial.source, .default)
         let update = guest(initial.choice.version)
+        XCTAssertEqual(run(update, in: context(session: nil, deviceId: mobileID(), link: 0)), .needsVersion(.mismatched))
         XCTAssertEqual(run(update, in: context(session: nil, link: 2)), .needsVersion(.mismatched))
         guard case .saved(let saved) = run(update, in: scope, preference("new", status: .subscribed, source: .explicit))
         else { return XCTFail() }

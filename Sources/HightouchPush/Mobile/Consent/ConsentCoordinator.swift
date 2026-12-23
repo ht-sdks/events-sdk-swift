@@ -3,7 +3,6 @@ import Foundation
 struct ConsentContext {
     let environmentKey: String
     let sessionId: String?
-    let generation: String
     let deviceId: String
     let guestLinkVersion: Int?
     let now: Date
@@ -57,10 +56,10 @@ final class ConsentCoordinator {
             guard context.sessionId == nil, let link = context.guestLinkVersion else {
                 return completion(.notGuest)
             }
-            subject = .guest(deviceId: context.deviceId, linkVersion: link)
+            subject = .guest(linkVersion: link)
         }
         let binding = ConsentBinding(epoch: epoch, environmentKey: context.environmentKey, sessionId: context.sessionId,
-                                     generation: context.generation, subject: subject,
+                                     deviceId: context.deviceId, subject: subject,
                                      topicId: request.topicId.lowercased())
         let call = Call(request, binding: binding, now: context.now, send: send, completion: completion)
         call.competingWrite = call.isWrite && queues[binding]?.contains(where: \.isWrite) == true

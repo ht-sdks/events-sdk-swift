@@ -54,12 +54,12 @@ enum ConsentRequest {
         let topic = binding.topicId
         switch self {
         case .guestRead, .guestWrite:
-            guard case .guest(let device, let link) = binding.subject else { throw MobileRequestError.invalidRequest }
+            guard case .guest(let link) = binding.subject else { throw MobileRequestError.invalidRequest }
             if case .guestWrite(_, let status, let version) = self {
-                return try MobileRequest(.guestWrite(.init(deviceId: device, expectedLinkVersion: link,
+                return try MobileRequest(.guestWrite(.init(deviceId: binding.deviceId, expectedLinkVersion: link,
                     topicId: topic, consentStatus: status, expectedConsentVersion: version.value)))
             }
-            return try MobileRequest(.guestRead(.init(deviceId: device, expectedLinkVersion: link, topicId: topic)))
+            return try MobileRequest(.guestRead(.init(deviceId: binding.deviceId, expectedLinkVersion: link, topicId: topic)))
         case .profileRead(let id, _, _):
             return try MobileRequest(.profileRead(.init(profileId: id, topicId: topic, intentOnly: nil)))
         case .prepare(let id, _, _):
