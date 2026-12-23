@@ -70,7 +70,7 @@ struct MobileRecord: Codable {
     var confirmed: Owned? { link?.sessionId == session?.id ? link : nil }
     var unlinking: Bool {
         guard session == nil, !wipe, !retired else { return false }
-        if let snapshot, snapshot.linkState != "guest" { return true }
+        if let snapshot, snapshot.linkState != .guest { return true }
         switch inFlight?.operation {
         case .register: return inFlight?.sessionId != nil
         case .intent, .link, .logout: return true
@@ -78,7 +78,7 @@ struct MobileRecord: Codable {
         }
     }
     var guestVersion: Int? {
-        guard !wipe, !unlinking, session == nil, snapshot?.linkState == "guest" else { return nil }
+        guard !wipe, !unlinking, session == nil, snapshot?.linkState == .guest else { return nil }
         return snapshot?.linkVersion
     }
     var linkState: HightouchPushLinkState {
@@ -90,7 +90,7 @@ struct MobileRecord: Codable {
     }
 
     func inboxFence(userId: String, token: String) -> String? {
-        guard !wipe, snapshot?.providerStatus == "active", let session, session.matches(userId), let link = confirmed,
+        guard !wipe, snapshot?.providerStatus == .active, let session, session.matches(userId), let link = confirmed,
               let ack = acknowledged, observed?.value == token, observed?.hash == ack.hash else { return nil }
         return [generation, session.id, link.key, ack.hash].joined(separator: ":")
     }
@@ -102,7 +102,7 @@ struct MobileRecord: Codable {
         intent = nil
         // A DELETE at a known non-guest version fences even an outstanding
         // link. A guest hold or first registration, however, needs evidence.
-        if user == nil, snapshot != nil, snapshot?.linkState != "guest",
+        if user == nil, snapshot != nil, snapshot?.linkState != .guest,
            inFlight?.operation != .wipe { inFlight = nil }
     }
 
@@ -123,8 +123,8 @@ struct MobileRecord: Codable {
         guard next.deviceId == deviceId else { return }
         if next.stateSeq > (snapshot?.stateSeq ?? 0) {
             snapshot = next
-            if next.linkState != "linked" || link?.key != next.linkRequestId { link = nil }
-            if next.linkState != "link_pending" || intent?.key != next.intentRequestId { intent = nil }
+            if next.linkState != .linked || link?.key != next.linkRequestId { link = nil }
+            if next.linkState != .linkPending || intent?.key != next.intentRequestId { intent = nil }
             if acknowledged?.version != next.tokenVersion { acknowledged = nil }
         }
         state = .confirmed
@@ -135,11 +135,11 @@ struct MobileRecord: Codable {
                                  metadataHash: write.metadataHash, version: server.tokenVersion, time: now)
         }
         guard let session, write.sessionId == session.id else { return }
-        if [.register, .intent].contains(write.operation), server.linkState == "link_pending",
+        if [.register, .intent].contains(write.operation), server.linkState == .linkPending,
            server.intentRequestId == write.key {
             intent = Owned(sessionId: session.id, key: write.key)
         }
-        if write.operation == .link, server.linkState == "linked", server.linkRequestId == write.key {
+        if write.operation == .link, server.linkState == .linked, server.linkRequestId == write.key {
             link = Owned(sessionId: session.id, key: write.key, verified: server.linkVerified)
             authBlock = nil
         }

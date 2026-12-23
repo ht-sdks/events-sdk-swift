@@ -3,10 +3,11 @@ import Foundation
 struct MobileHost {
     var gate: () -> MobileGate
     var delegate: () -> HightouchPushAuthDelegate? = { nil }
+    var installationObserver: () -> HightouchPushInstallationObserver? = { nil }
     var cachedToken: () -> String? = { nil }
     var requestToken: () -> Void = {}
     var identityChanged: () -> Void = {}
-    var report: (String) -> Void = { _ in }
+    var report: @MainActor (String) -> Void = { _ in }
     var interval = HightouchPushConfig.defaultTokenUploadInterval
 }
 
@@ -62,7 +63,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     var refreshed = false
     var retryKey: String?
     var recoveredSession: String?
-    var reported = Set<String>()
+    private var reported = Set<String>()
     var retries = [MobileOperation: Int]()
     var parked = Set<MobileOperation>()
     var configurationBlocked = false
@@ -84,6 +85,7 @@ final class MobileSyncEngine: @unchecked Sendable {
     }
 
     func publish() {
+        dispatchPrecondition(condition: .onQueue(queue))
         let changing = record?.environment.key != target?.key
         let copy = View(record: changing ? nil : record, unavailable: unavailable ?? (changing ? .deletionPending : nil),
                         legacy: legacy, epoch: epoch, deletionFailure: decommissionFailure)
@@ -93,7 +95,8 @@ final class MobileSyncEngine: @unchecked Sendable {
     }
 
     func report(_ code: String) {
+        dispatchPrecondition(condition: .onQueue(queue))
         guard reported.insert(code).inserted else { return }
-        DispatchQueue.main.async { [host] in host.report(code) }
+        DispatchQueue.main.async { [report = host.report] in report(code) }
     }
 }

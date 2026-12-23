@@ -31,8 +31,13 @@ enum RetryPolicy {
 
 struct DeviceMetadata {
     let fields: [String: String]
-    var hash: String {
-        mobileHash((try? JSONEncoder.sorted.encode(fields)) ?? Data())
+    let hash: String
+
+    init(fields: [String: String]) {
+        self.fields = fields
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        hash = mobileHash((try? encoder.encode(fields)) ?? Data())
     }
 
     static func current() -> Self {
@@ -50,14 +55,6 @@ struct DeviceMetadata {
         return Self(fields: fields.filter { _, value in
             (1...256).contains(value.utf16.count) && !hasControlCharacters(value)
         })
-    }
-}
-
-private extension JSONEncoder {
-    static var sorted: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return encoder
     }
 }
 
@@ -131,7 +128,7 @@ struct MobileScheduler {
             let changed = token.hash != r.acknowledged?.hash
             let age = now.timeIntervalSince(r.acknowledged?.time ?? .distantPast)
             let heartbeat = age >= interval || age < 0 || metadata.hash != r.acknowledged?.metadataHash
-            if changed ? fresh : heartbeat && r.snapshot?.providerStatus == "active" { return .write(.token) }
+            if changed ? fresh : heartbeat && r.snapshot?.providerStatus == .active { return .write(.token) }
         }
         if signingIn && r.authBlock == nil && RetryPolicy.remaining(until: r.floors[.verification], now: now) == 0 {
             return send(.link)
@@ -142,38 +139,46 @@ struct MobileScheduler {
     func request(_ op: MobileOperation, _ r: MobileRecord) throws -> (MobileRequest, InFlight) {
         let previous = r.inFlight
         var write = InFlight(operation: op, key: mobileID(), sessionId: r.session?.id, at: now)
-        var fields: [String: Any] = ["deviceId": r.deviceId]
+        let request: MobileRequest
+        let version = r.snapshot?.linkVersion ?? 0
+        if let previous, previous.operation == op, op != .register, op != .token {
+            let lifetime: TimeInterval = op == .wipe ? 30 * 86400 : 86400
+            if (0..<lifetime).contains(now.timeIntervalSince(previous.at)) { write = previous }
+            // Even a renewed cancellation fences the original hold.
+            if op == .logout { write.cancel = previous.cancel }
+        }
         switch op {
         case .register, .token:
-            fields["token"] = r.observed?.value
-            if r.omitMetadata != fingerprint(op, r) { fields["metadata"] = metadata.fields }
-            write.tokenHash = r.observed?.hash
+            guard let token = r.observed else { throw MobileRequestError.invalidRequest }
+            let fields = r.omitMetadata == fingerprint(op, r) ? nil : metadata.fields
+            write.tokenHash = token.hash
             write.metadataHash = metadata.hash
             if op == .register {
-                fields["platform"] = "ios"
-                // A negative read may race the first POST. Only regenerate the
-                // original inputs under its key, even if logout intervened.
+                // A negative read may race the first POST. Reproduce its original
+                // inputs under its key, even if logout intervened.
                 if let previous, previous.operation == .register { write = previous }
-                if write.sessionId != nil { fields["startLinkIntent"] = true }
-            } else { fields["expectedTokenVersion"] = r.snapshot?.tokenVersion }
-        case .intent, .link, .logout, .wipe:
-            fields["expectedLinkVersion"] = r.snapshot?.linkVersion ?? 0
-            if let previous, previous.operation == op {
-                let lifetime: TimeInterval = op == .wipe ? 30 * 86400 : 86400
-                if (0..<lifetime).contains(now.timeIntervalSince(previous.at)) { write = previous }
-                // A new cancellation still fences the original hold, not its expired DELETE.
-                if op == .logout { write.cancel = previous.cancel }
+                request = try MobileRequest(.register(.init(deviceId: r.deviceId, token: token.value,
+                    metadata: fields, startLinkIntent: write.sessionId == nil ? nil : true)), key: write.key)
+            } else {
+                guard let snapshot = r.snapshot else { throw MobileRequestError.invalidRequest }
+                request = try MobileRequest(.token(.init(deviceId: r.deviceId, token: token.value,
+                    expectedTokenVersion: snapshot.tokenVersion, metadata: fields)), key: write.key)
             }
-            if op == .link {
-                fields["intentRequestId"] = r.intent?.key
-                fields["userId"] = r.session?.userId
-            } else if op == .logout {
-                if r.snapshot?.linkState != "guest" { write.cancel = r.snapshot?.intentRequestId }
-                else if previous?.operation == .intent { write.cancel = previous?.key }
-                fields["cancelIntent"] = write.cancel
-            }
+        case .intent:
+            request = try MobileRequest(.intent(.init(deviceId: r.deviceId, expectedLinkVersion: version)), key: write.key)
+        case .link:
+            guard let intent = r.intent, let session = r.session else { throw MobileRequestError.invalidRequest }
+            request = try MobileRequest(.link(.init(deviceId: r.deviceId, expectedLinkVersion: version,
+                intentRequestId: intent.key, userId: session.userId)), key: write.key)
+        case .logout:
+            if r.snapshot?.linkState != .guest { write.cancel = r.snapshot?.intentRequestId }
+            else if previous?.operation == .intent { write.cancel = previous?.key }
+            request = try MobileRequest(.logout(.init(deviceId: r.deviceId, expectedLinkVersion: version,
+                cancelIntent: write.cancel)), key: write.key)
+        case .wipe:
+            request = try MobileRequest(.wipe(.init(deviceId: r.deviceId, expectedLinkVersion: version)), key: write.key)
         default: throw MobileRequestError.invalidRequest
         }
-        return (try MobileRequest(operation: op, key: write.key, fields: fields), write)
+        return (request, write)
     }
 }

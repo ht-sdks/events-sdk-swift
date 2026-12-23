@@ -23,10 +23,10 @@ struct MobileStateFixture {
                         metadata: metadata ?? self.metadata, interval: 60)
     }
 
-    func snapshot(_ state: String = "guest", version: Int = 0, token: Int = 1, seq: Int = 1,
+    func snapshot(_ state: MobileSnapshot.LinkState = .guest, version: Int = 0, token: Int = 1, seq: Int = 1,
                   intent: String? = nil, link: String? = nil, device: String? = nil) -> MobileSnapshot {
         MobileSnapshot(deviceId: device ?? self.device, linkState: state, linkVersion: version,
-                       tokenVersion: token, stateSeq: seq, providerStatus: "active",
+                       tokenVersion: token, stateSeq: seq, providerStatus: .active,
                        linkVerified: link != nil,
                        intentRequestId: intent, linkRequestId: link)
     }
@@ -49,7 +49,7 @@ struct MobileStateFixture {
     var pending: MobileRecord {
         var record = guest
         record.session = session
-        record.snapshot = snapshot("link_pending", version: 1, seq: 2, intent: intent)
+        record.snapshot = snapshot(.linkPending, version: 1, seq: 2, intent: intent)
         record.intent = .init(sessionId: session.id, key: intent)
         return record
     }
@@ -96,26 +96,35 @@ final class MobileScheduler_Tests: XCTestCase {
     }
 
     func testFirstRegistrationOwnsOnlyMatchingIntentInSameSession() throws {
+        struct Payload: Decodable {
+            let startLinkIntent: Bool?
+            let intentRequestId: String?
+            let expectedLinkVersion: Int?
+        }
+        func payload(_ request: MobileRequest) throws -> Payload {
+            try JSONDecoder().decode(Payload.self, from: XCTUnwrap(request.body))
+        }
         let plan = f.scheduler()
         var initial = f.first
-        XCTAssertNil(try plan.request(.register, initial).0.bodyFields["startLinkIntent"])
+        XCTAssertNil(try payload(plan.request(.register, initial).0).startLinkIntent)
         initial.session = f.session
         let (request, evidence) = try plan.request(.register, initial)
-        XCTAssertEqual(request.bodyFields["startLinkIntent"] as? Bool, true)
+        XCTAssertEqual(try payload(request).startLinkIntent, true)
         for sameSession in [true, false] {
             for sameKey in [true, false] {
                 var state = initial
                 state.inFlight = evidence
                 if !sameSession { state.setSession(MobileSession(userId: f.session.userId)) }
-                state.accept(f.snapshot("link_pending", intent: sameKey ? evidence.key : mobileID()),
+                state.accept(f.snapshot(.linkPending, intent: sameKey ? evidence.key : mobileID()),
                              receipt: evidence.key, now: f.now)
                 state.inFlight = nil
                 let owned = sameSession && sameKey
                 XCTAssertEqual(plan.next(state), .write(owned ? .link : .intent))
                 if owned {
                     let link = try plan.request(.link, state).0
-                    XCTAssertEqual(link.bodyFields["intentRequestId"] as? String, evidence.key)
-                    XCTAssertEqual(link.bodyFields["expectedLinkVersion"] as? Int, 0)
+                    let body = try payload(link)
+                    XCTAssertEqual(body.intentRequestId, evidence.key)
+                    XCTAssertEqual(body.expectedLinkVersion, 0)
                     XCTAssertNotEqual(link.key, evidence.key)
                 }
             }
