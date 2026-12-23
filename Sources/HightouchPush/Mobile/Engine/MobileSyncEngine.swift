@@ -218,13 +218,13 @@ final class MobileSyncEngine: @unchecked Sendable {
         let leaving = environment != target
         let resolver = InstallationResolver(store: runtime.credentials)
         let result = try resolver.resolve(environment: environment, deviceId: old?.deviceId,
-                                          generation: old?.generation, retired: old?.retired == true)
+                                          retired: old?.retired == true)
         record = old
         credential = nil
         switch result {
         case .existing(let current): credential = current
         case .created(let new, _):
-            record = MobileRecord(environment: environment, deviceId: new.deviceId, generation: new.generation)
+            record = MobileRecord(environment: environment, deviceId: new.deviceId)
             credential = new
         case .missing:
             let deletion = leaving || old?.wipe == true || pendingSafety == .wipe
@@ -310,10 +310,10 @@ final class MobileSyncEngine: @unchecked Sendable {
                 do {
                     let resolver = InstallationResolver(store: engine.runtime.credentials)
                     guard case let .created(new, _) = try resolver.resolve(
-                        environment: r.environment, deviceId: nil, generation: nil, retired: false
+                        environment: r.environment, deviceId: nil, retired: false
                     ) else { throw CocoaError(.fileWriteUnknown) }
                     engine.credential = new
-                    var fresh = MobileRecord(environment: r.environment, deviceId: new.deviceId, generation: new.generation)
+                    var fresh = MobileRecord(environment: r.environment, deviceId: new.deviceId)
                     fresh.session = r.session
                     fresh.deletion = r.deletion
                     fresh.floors = r.floors

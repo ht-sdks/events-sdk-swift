@@ -155,7 +155,7 @@ extension MobileSyncEngine {
 
     struct AuthNotice: Hashable {
         let session: String?
-        let generation: String?
+        let deviceId: String?
         let userHash: String
         let error: HightouchPushJWTError
         let operation: HightouchPushAuthNotice.Operation
@@ -165,9 +165,9 @@ extension MobileSyncEngine {
     func notifyAuth(_ user: String, _ error: HightouchPushJWTError, _ operation: HightouchPushAuthNotice.Operation,
                     _ disposition: HightouchPushAuthNotice.Disposition) {
         let session = record?.session?.id
-        let generation = record?.generation
+        let deviceId = record?.deviceId
         guard host.delegate() != nil else { return }
-        let notice = AuthNotice(session: session, generation: generation, userHash: mobileHash(Data(user.utf8)),
+        let notice = AuthNotice(session: session, deviceId: deviceId, userHash: mobileHash(Data(user.utf8)),
                                 error: error, operation: operation, disposition: disposition)
         let failure = HightouchPushAuthNotice(userId: user, error: error, operation: operation,
                                              disposition: disposition, deviceIsLinkPending: record?.intent != nil)
@@ -175,7 +175,7 @@ extension MobileSyncEngine {
             let gate = host.gate()
             guard let self, let delegate = host.delegate(), gate.enabled, operation != .link || gate.collection else { return }
             let view = self.view
-            guard view.epoch == epoch, view.record?.generation == generation,
+            guard view.epoch == epoch, view.record?.deviceId == deviceId,
                   view.record?.session?.id == session, self.notified.insert(notice).inserted else { return }
             delegate.hightouchPush(didReceiveAuthenticationNotice: failure)
         }

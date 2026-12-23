@@ -274,6 +274,18 @@ final class MobileSafety_Tests: XCTestCase {
         XCTAssertFalse(f.inFlight)
     }
 
+    func testMatchingDeviceIDDoesNotAuthorizeAChangedSecret() throws {
+        let f = try RecoveryFixture()
+        f.launch()
+        let current = try XCTUnwrap(f.credentials.read(f.environment.key))
+        let altered = InstallationCredential(deviceId: current.deviceId, secret: try InstallationCredential.mint().secret,
+                                             createdAt: current.createdAt)
+        try f.credentials.update(altered, for: f.environment.key)
+        f.engine.observe("aaaa", fromOS: true)
+        XCTAssertEqual(f.engine.view.unavailable, .credentialStorage)
+        XCTAssertTrue(f.operations.isEmpty)
+    }
+
     func testCollisionReplacesCredentialOnceButRetainsSessionAndJWT() throws {
         for probeResponse: MobileResponse? in [invalid, occupied, nil] {
             let f = try RecoveryFixture()
@@ -290,7 +302,7 @@ final class MobileSafety_Tests: XCTestCase {
             }
             let fresh = try f.answer(.register)
             XCTAssertNotEqual(fresh.credential.deviceId, first.credential.deviceId)
-            XCTAssertNotEqual(fresh.credential.generation, first.credential.generation)
+            XCTAssertTrue(fresh.credential.secret != first.credential.secret)
             XCTAssertEqual(fresh.fields["startLinkIntent"] as? Bool, true)
             let link = try f.answer(.link)
             XCTAssertEqual(link.jwt, jwt)

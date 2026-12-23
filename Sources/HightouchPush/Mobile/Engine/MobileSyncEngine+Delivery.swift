@@ -18,7 +18,7 @@ extension MobileSyncEngine {
             requestedToken = true
             DispatchQueue.main.async { [weak self, host, epoch] in
                 guard let view = self?.view, view.epoch == epoch, view.unavailable == nil,
-                      let live = view.record, live.generation == r.generation, !live.retired,
+                      let live = view.record, live.deviceId == r.deviceId, !live.retired,
                       !live.wipe, host.gate().open else { return }
                 host.requestToken()
             }

@@ -117,9 +117,9 @@ extension MobileSyncEngine {
         do {
             let resolver = InstallationResolver(store: runtime.credentials)
             guard case let .created(fresh, _) = try resolver.resolve(
-                environment: old.environment, deviceId: nil, generation: nil, retired: false
+                environment: old.environment, deviceId: nil, retired: false
             ) else { throw InstallationStoreError.verificationFailed }
-            var next = MobileRecord(environment: old.environment, deviceId: fresh.deviceId, generation: fresh.generation)
+            var next = MobileRecord(environment: old.environment, deviceId: fresh.deviceId)
             next.session = old.session
             next.observed = old.observed
             next.floors = old.floors
@@ -148,7 +148,7 @@ extension MobileSyncEngine {
     // leaves an unambiguous instruction for InstallationResolver on launch.
     private func retire(_ state: MobileRecord.State, deletion: HightouchPushDataDeletionStatus) {
         guard let old = record else { return }
-        var dead = MobileRecord(environment: old.environment, deviceId: old.deviceId, generation: old.generation)
+        var dead = MobileRecord(environment: old.environment, deviceId: old.deviceId)
         dead.state = state
         dead.deletion = deletion
         dead.session = old.wipe ? old.session : nil
