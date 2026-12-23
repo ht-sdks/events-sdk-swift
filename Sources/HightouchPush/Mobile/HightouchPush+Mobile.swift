@@ -132,6 +132,8 @@ extension HightouchPush {
     public static var dataDeletionStatus: HightouchPushDataDeletionStatus {
         let binding = mobile
         let view = binding.engine?.view
+        // An in-memory wipe alone doesn't guarantee that a relaunch can resume it.
+        if view?.unavailable == .credentialStorage { return .unavailable(.credentialStorage) }
         if let record = view?.record, record.environment.key == binding.key, record.deletion != .notRequested {
             return record.deletion
         }

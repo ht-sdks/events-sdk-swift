@@ -178,7 +178,12 @@ final class MobileSyncEngine: @unchecked Sendable {
         }
         if !initialized || unavailable == .credentialStorage {
             do {
-                if dirty, let record { try runtime.records.save(record); dirty = false }
+                if dirty, var record {
+                    // Never replace a saved wipe with an earlier dirty logout on retry.
+                    if let pendingSafety, record.environment == target { record.applySafety(pendingSafety) }
+                    try runtime.records.save(record)
+                    dirty = false
+                }
                 try bootstrap()
                 initialized = true
                 unavailable = nil
@@ -192,9 +197,7 @@ final class MobileSyncEngine: @unchecked Sendable {
         // need another synchronous replacement before driving the scheduler.
         if record?.environment == target && (pendingSafety != nil || !deferredInputs.isEmpty) {
             if let safety = pendingSafety {
-                if safety == .wipe { record?.beginWipe() }
-                else { record?.setSession(nil) }
-                record?.failures[safety] = nil
+                record?.applySafety(safety)
                 pendingSafety = nil
             }
             let pending = deferredInputs
@@ -262,6 +265,7 @@ final class MobileSyncEngine: @unchecked Sendable {
         }
         record = current
         try store.save(current)
+        try store.clearSafetyFiles()
         if leaving && current.retired { try finishDecommission(current) }
     }
 
@@ -343,8 +347,13 @@ final class MobileSyncEngine: @unchecked Sendable {
             resetAuth()
             cancelFlight()
             deferredInputs.removeAll() // release any JWT supplied while locked
-            if pendingSafety != .wipe { pendingSafety = wipe ? .wipe : .logout }
+            let safety: MobileOperation = wipe || pendingSafety == .wipe ? .wipe : .logout
+            pendingSafety = safety
             wake()
+            if unavailable == .credentialStorage && (dirty || pendingSafety != nil) {
+                do { try runtime.records.preserveSafety(safety) }
+                catch { report("safety_storage") }
+            }
         }
     }
 

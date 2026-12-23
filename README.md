@@ -146,7 +146,12 @@ Otherwise the guest can make topic choices. Engagement stays on analytics.
 `logout()` cancels a pending link or unlinks the device. The guest starts again at
 topic defaults: subscribed for `opt_out`, unsubscribed for `opt_in`. Logout is not
 an unsubscribe. `wipeData()` disables collection and requests
-revocation; check `dataDeletionStatus` or listen for the installation observer's callback.
+revocation. Check `dataDeletionStatus` or listen for the installation observer's callback.
+If `linkState` after logout or `dataDeletionStatus` after a wipe reports
+`.unavailable(.credentialStorage)`, the SDK retries when storage recovers in the
+same process. If the app exits first, the request may not have reached disk.
+On launch, retry any outstanding logout or wipe before signing in again.
+
 `.noServerRecord` is not proof this request erased the record. Background delivery
 is not guaranteed if the app never runs again. Delivered and queued analytics and
 cached messages are not erased. After wipe or credential invalidation, enrollment
