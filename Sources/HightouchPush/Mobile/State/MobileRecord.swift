@@ -41,7 +41,6 @@ struct MobileRecord: Codable {
 
     let environment: MobileEnvironment
     let deviceId: String
-    let generation: String
     var state = State.unconfirmed
     var session: MobileSession?
     var observed: Token?
@@ -92,7 +91,7 @@ struct MobileRecord: Codable {
     func inboxFence(userId: String, token: String) -> String? {
         guard !wipe, snapshot?.providerStatus == .active, let session, session.matches(userId), let link = confirmed,
               let ack = acknowledged, observed?.value == token, observed?.hash == ack.hash else { return nil }
-        return [generation, session.id, link.key, ack.hash].joined(separator: ":")
+        return [deviceId, session.id, link.key, ack.hash].joined(separator: ":")
     }
 
     mutating func setSession(_ user: MobileSession?) {

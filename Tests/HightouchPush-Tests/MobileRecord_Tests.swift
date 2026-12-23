@@ -39,11 +39,46 @@ final class MobileRecord_Tests: XCTestCase {
             XCTAssertFalse(files.contains { $0.hasPrefix(".mobile-") })
         }
         let recovered = try XCTUnwrap(store.load())
-        XCTAssertEqual(recovered.generation, record.generation)
+        XCTAssertEqual(recovered.deviceId, record.deviceId)
         XCTAssertEqual(recovered.session?.id, record.session?.id)
         XCTAssertEqual(recovered.snapshot, record.snapshot)
         XCTAssertEqual(recovered.inFlight?.key, record.inFlight?.key)
         return recovered
+    }
+
+    func testLegacyInstallationFailuresStayBlockedAcrossUpgradeAndReopen() throws {
+        let marker = mobileID()
+        let plan = f.scheduler()
+        var record = f.pending
+        record.inFlight = try plan.request(.link, record).1
+        record.floors[.hold] = f.now.addingTimeInterval(30)
+        for op in [MobileOperation.state, .logout, .wipe] {
+            let old = op.rawValue + ":" + mobileHash(Data(marker.utf8))
+            record.failures[op] = .init(input: old, conflicts: 2, blocked: "invalid_request")
+        }
+        let linkInput = plan.fingerprint(.link, record)
+        record.failures[.link] = .init(input: linkInput, conflicts: 1)
+        try store.save(record)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        json["generation"] = marker
+        try JSONSerialization.data(withJSONObject: json).write(to: file)
+
+        for _ in 0..<2 {
+            let loaded = try XCTUnwrap(store.load())
+            XCTAssertEqual(loaded.deviceId, record.deviceId)
+            XCTAssertEqual(loaded.inFlight?.key, record.inFlight?.key)
+            XCTAssertEqual(loaded.floors, record.floors)
+            XCTAssertEqual(loaded.failures[.link]?.input, linkInput)
+            XCTAssertEqual(plan.next(loaded), .idle)
+            for op in [MobileOperation.state, .logout, .wipe] {
+                XCTAssertEqual(loaded.failures[op]?.input, plan.fingerprint(op, loaded))
+                XCTAssertEqual(loaded.failures[op]?.conflicts, 2)
+                XCTAssertEqual(loaded.failures[op]?.blocked, "invalid_request")
+            }
+            try store.save(loaded)
+        }
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        XCTAssertNil(saved["generation"])
     }
 
     func testOneAtomicFileExcludesBackupsAndReopensAcrossWrites() throws {

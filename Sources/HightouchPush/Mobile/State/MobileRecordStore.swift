@@ -55,7 +55,20 @@ struct MobileRecordStore {
     func load() throws -> MobileRecord? {
         do {
             let data = try Data(contentsOf: path("index"))
-            return try JSONDecoder().decode(MobileRecord.self, from: data)
+            let decoder = JSONDecoder()
+            var record = try decoder.decode(MobileRecord.self, from: data)
+            // Older builds keyed these failures by a second installation UUID.
+            // Keep matching blocks and conflict counts without reviving stale inputs.
+            struct LegacyMarker: Decodable { let generation: String }
+            if !record.failures.isEmpty, let old = try? decoder.decode(LegacyMarker.self, from: data) {
+                for op in [MobileOperation.state, .logout, .wipe] {
+                    guard let failure = record.failures[op],
+                          failure.input == MobileScheduler.fingerprint(op, input: old.generation) else { continue }
+                    record.failures[op] = .init(input: MobileScheduler.fingerprint(op, input: record.deviceId),
+                                                conflicts: failure.conflicts, blocked: failure.blocked)
+                }
+            }
+            return record
         } catch CocoaError.fileReadNoSuchFile { return nil }
     }
 
@@ -74,7 +87,7 @@ struct MobileRecordStore {
             let header = try? JSONDecoder().decode(Header.self, from: data)
             guard let env = header?.active ?? header?.environment ?? target,
                   let credential = try credentials.read(env.key) else { return nil }
-            var guest = MobileRecord(environment: env, deviceId: credential.deviceId, generation: credential.generation)
+            var guest = MobileRecord(environment: env, deviceId: credential.deviceId)
             // An old credential may already have registered. Decommissioning
             // before the first read must still revoke it.
             guest.registrationSent = Date()

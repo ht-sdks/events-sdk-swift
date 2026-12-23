@@ -10,7 +10,6 @@ struct MobileStateFixture {
     let now = Date(timeIntervalSince1970: 1_750_000_000)
     let environment = try! MobileEnvironment(appId: mobileID(), region: .awsUsEast1)
     let device = mobileID()
-    let generation = mobileID()
     let launch = mobileID()
     let session = MobileSession(userId: "A")
     let intent = mobileID()
@@ -32,7 +31,7 @@ struct MobileStateFixture {
     }
 
     var first: MobileRecord {
-        var record = MobileRecord(environment: environment, deviceId: device, generation: generation)
+        var record = MobileRecord(environment: environment, deviceId: device)
         record.observed = .init(value: "aabbccdd", launch: launch)
         return record
     }
@@ -57,6 +56,19 @@ struct MobileStateFixture {
 
 final class MobileScheduler_Tests: XCTestCase {
     private let f = MobileStateFixture()
+
+    func testInstallationFailureBlocksOnlyItsDevice() {
+        let plan = f.scheduler()
+        var current = f.pending
+        current.setSession(nil)
+        let other = MobileRecord(environment: f.environment, deviceId: mobileID())
+        let input = plan.fingerprint(.logout, current)
+        XCTAssertEqual(input, "logout:" + mobileHash(Data(f.device.utf8)))
+        current.failures[.logout] = .init(input: input, blocked: "invalid_request")
+        XCTAssertEqual(plan.next(current), .idle)
+        current.failures[.logout] = .init(input: plan.fingerprint(.logout, other), blocked: "invalid_request")
+        XCTAssertEqual(plan.next(current), .write(.logout))
+    }
 
     func testDecisionTable() throws {
         var signingIn = f.guest

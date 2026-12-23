@@ -79,8 +79,12 @@ struct MobileScheduler {
         switch op {
         case .register, .token: input = (record.observed?.hash ?? "") + metadata.hash
         case .intent, .link: input = record.session?.id ?? ""
-        default: input = record.generation
+        default: input = record.deviceId
         }
+        return Self.fingerprint(op, input: input)
+    }
+
+    static func fingerprint(_ op: MobileOperation, input: String) -> String {
         return op.rawValue + ":" + mobileHash(Data(input.utf8))
     }
 
