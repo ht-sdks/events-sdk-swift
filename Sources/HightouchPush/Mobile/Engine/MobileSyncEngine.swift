@@ -63,6 +63,8 @@ final class MobileSyncEngine: @unchecked Sendable {
     var refreshed = false
     var retryKey: String?
     var recoveredSession: String?
+    // Reserve a notification only when the main-queue delivery passes its fence.
+    @MainActor var notified = Set<AuthNotice>()
     private var reported = Set<String>()
     var retries = [MobileOperation: Int]()
     var parked = Set<MobileOperation>()
@@ -98,5 +100,271 @@ final class MobileSyncEngine: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         guard reported.insert(code).inserted else { return }
         DispatchQueue.main.async { [report = host.report] in report(code) }
+    }
+
+    func configure(_ environment: MobileEnvironment?, host: MobileHost) {
+        queue.sync {
+            epoch += 1
+            let changed = target?.key != environment?.key
+            resetAuth(clearCache: changed)
+            cancelFlight()
+            if changed {
+                deferredInputs.removeAll()
+                pendingSafety = nil // decommission supersedes either safety intent
+                configurationBlocked = false
+                blockedProbe = false
+            }
+            self.host = host
+            target = environment
+            legacy = false
+            initialized = false
+            wake()
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            epoch += 1
+            resetAuth()
+            cancelFlight()
+            initialized = false
+            unavailable = .invalidConfiguration
+            timer = nil
+            publish()
+        }
+    }
+
+    func trigger(refreshAuth: Bool = true) {
+        queue.sync {
+            requestedToken = false
+            wake(refreshAuth: refreshAuth)
+        }
+    }
+
+    /// A Keychain reset can occur without a process restart. Never rely on
+    /// the in-memory secret once its persistent counterpart disappears.
+    func verifyCredential() -> Bool {
+        guard let credential, let r = record else { return false }
+        do {
+            let stored = try runtime.credentials.read(r.environment.key)
+            if stored == credential { return true }
+            if stored == nil {
+                self.credential = nil
+                cancelFlight()
+                if r.wipe {
+                    finishWipe(.failed("credential_lost"))
+                } else {
+                    invalidate(.credentialLost)
+                    drive()
+                }
+                return false
+            }
+        } catch {
+            // Not readable is different from missing; retain the obligation.
+        }
+        storageUnavailable()
+        return false
+    }
+
+    func wake(refreshAuth: Bool = false, resetRetries: Bool = true, driveAfter: Bool = true) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if resetRetries {
+            parked.removeAll()
+            retries.removeAll()
+        }
+        if !initialized || unavailable == .credentialStorage {
+            do {
+                if dirty, let record { try runtime.records.save(record); dirty = false }
+                try bootstrap()
+                initialized = true
+                unavailable = nil
+            } catch {
+                storageUnavailable()
+                return
+            }
+        }
+        if legacy { publish(); return }
+        // bootstrap() already committed its record. Only newly applied inputs
+        // need another synchronous replacement before driving the scheduler.
+        if record?.environment == target && (pendingSafety != nil || !deferredInputs.isEmpty) {
+            if let safety = pendingSafety {
+                if safety == .wipe { record?.beginWipe() }
+                else { record?.setSession(nil) }
+                record?.failures[safety] = nil
+                pendingSafety = nil
+            }
+            let pending = deferredInputs
+            deferredInputs.removeAll()
+            for input in pending { input(self) }
+            guard persist() else { return }
+        } else {
+            publish()
+        }
+        guard driveAfter else { return }
+        if record?.authBlock != nil { recoverAuthBlock(explicit: refreshAuth) }
+        drive()
+    }
+
+    private func bootstrap() throws {
+        let store = runtime.records
+        retryKey = nil
+        let old = try store.restore(target, credentials: runtime.credentials)
+        guard let environment = old?.environment ?? target else {
+            record = nil
+            credential = nil
+            legacy = true
+            return
+        }
+        let leaving = environment != target
+        let resolver = InstallationResolver(store: runtime.credentials)
+        let result = try resolver.resolve(environment: environment, deviceId: old?.deviceId,
+                                          retired: old?.retired == true)
+        record = old
+        credential = nil
+        switch result {
+        case .existing(let current): credential = current
+        case .created(let new, _):
+            record = MobileRecord(environment: environment, deviceId: new.deviceId)
+            credential = new
+        case .missing:
+            let deletion = leaving || old?.wipe == true || pendingSafety == .wipe
+            pendingSafety = nil
+            if deletion {
+                record?.state = .revoked
+                record?.wipe = false
+                record?.deletion = .failed("credential_lost")
+                notifyDeletion(.failed("credential_lost"))
+            } else {
+                record?.state = .invalidated
+                DispatchQueue.main.async { [host] in host.installationObserver()?.hightouchPushDidResetInstallation(reason: .credentialLost) }
+            }
+            record?.setSession(nil)
+            record?.observed = nil
+            record?.snapshot = nil
+            record?.inFlight = nil
+            resetAuth()
+        case .retired: break
+        }
+        guard var current = record else { throw CocoaError(.fileReadCorruptFile) }
+        if leaving && !current.retired { current.beginWipe() }
+        if !leaving && !current.retired && !current.wipe {
+            if let token = host.cachedToken(), current.observed?.launch != runtime.launch {
+                current.observed = .init(value: token)
+            }
+            if current.failures.values.contains(where: { $0.blocked != nil }) && !blockedProbe && current.stateProbe == nil {
+                current.stateProbe = .ordinary
+                blockedProbe = true
+            }
+        }
+        record = current
+        try store.save(current)
+        if leaving && current.retired { try finishDecommission(current) }
+    }
+
+    func finishDecommission(_ previous: MobileRecord) throws {
+        if case .failed = previous.deletion { decommissionFailure = previous.deletion }
+        try runtime.records.remove()
+        requestedToken = false
+        configurationBlocked = false
+        try bootstrap()
+    }
+
+    @discardableResult func persist() -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let record else { publish(); return false }
+        do {
+            try runtime.records.save(record)
+            dirty = false
+            publish()
+            return true
+        } catch {
+            dirty = true
+            storageUnavailable()
+            return false
+        }
+    }
+
+    func storageUnavailable() {
+        unavailable = .credentialStorage
+        settle(.unavailable(.credentialStorage))
+        resetAuth()
+        cancelFlight()
+        publish()
+        report("credential_storage")
+    }
+
+    /// Locked-device inputs are held in order until both stores can be read.
+    func input(resetRetries: Bool = true, _ work: @escaping (MobileSyncEngine) -> Void) {
+        queue.sync {
+            deferredInputs.append(work)
+            wake(resetRetries: resetRetries)
+        }
+    }
+
+    func observe(_ value: String, fromOS: Bool) {
+        guard !value.isEmpty else { return }
+        input(resetRetries: fromOS) { engine in
+            guard var r = engine.record, !r.wipe else { return }
+            if r.retired {
+                guard fromOS && engine.host.gate().open else { return }
+                do {
+                    let resolver = InstallationResolver(store: engine.runtime.credentials)
+                    guard case let .created(new, _) = try resolver.resolve(
+                        environment: r.environment, deviceId: nil, retired: false
+                    ) else { throw CocoaError(.fileWriteUnknown) }
+                    engine.credential = new
+                    var fresh = MobileRecord(environment: r.environment, deviceId: new.deviceId)
+                    fresh.session = r.session
+                    fresh.deletion = r.deletion
+                    fresh.floors = r.floors
+                    r = fresh
+                } catch { engine.storageUnavailable(); return }
+            }
+            if fromOS {
+                r.observed = .init(value: value, launch: engine.runtime.launch)
+                for op in [MobileOperation.token, .register] {
+                    guard let failure = r.failures[op], let code = failure.blocked else { continue }
+                    if MobileFailureCode(rawValue: code) != .tokenOccupied || engine.record?.observed?.launch != engine.runtime.launch ||
+                        failure.input != engine.scheduler.fingerprint(op, r) { r.failures[op] = nil }
+                }
+            } else if r.observed?.launch != engine.runtime.launch {
+                r.observed = .init(value: value)
+            }
+            engine.record = r
+        }
+    }
+
+    func logout(wipe: Bool = false) {
+        queue.sync {
+            resetAuth()
+            cancelFlight()
+            deferredInputs.removeAll() // release any JWT supplied while locked
+            if pendingSafety != .wipe { pendingSafety = wipe ? .wipe : .logout }
+            wake()
+        }
+    }
+
+    func cancelFlight() {
+        flight = nil
+        timer = nil
+        if let task { DispatchQueue.global().async { task.cancel() } }
+        task = nil
+    }
+
+    func resetAuth(clearCache: Bool = true) {
+        authRequest = nil
+        if clearCache {
+            triedLinkJWTs.removeAll()
+            refreshed = false
+            recoveredSession = nil
+        }
+        cache.reset(keepingTokens: !clearCache)
+        settle(.superseded)
+    }
+
+    func settle(_ result: HightouchPushIdentifyResult) {
+        let pending = waiters
+        waiters.removeAll()
+        DispatchQueue.global().async { pending.forEach { $0(result) } }
     }
 }
