@@ -4,11 +4,30 @@ import Foundation
 #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
 import CoreData
 
-/// Fetches messages and reconciles them into the store. Cooldown and coalescing are per owner: a
-/// sync for a different owner than the one in flight is queued behind it, not joined to it. So is a
-/// forced sync for the same owner, since the in-flight response may predate whatever forced it.
+/// Cooldown and coalescing are per owner and, in mobile mode, per confirmed installation,
+/// session and token. A forced sync always queues behind an in-flight fetch.
 final class MessagesSyncCoordinator {
     typealias Completion = (Result<HightouchMessagesChange, Error>) -> Void
+
+    private struct Scope {
+        let owner: MessageOwner
+        let deviceToken: String
+        let fence: InboxFence
+        let cooldownKey: String
+
+        init(owner: MessageOwner, deviceToken: String, fence: InboxFence) {
+            self.owner = owner
+            self.deviceToken = deviceToken
+            self.fence = fence
+            switch fence {
+            case .legacy:
+                cooldownKey = owner.storageKey
+            case .mobile(let confirmation):
+                // Scope the cooldown to this confirmation without persisting it in the clear.
+                cooldownKey = "mobile:" + mobileHash(Data("\(owner.storageKey)\n\(confirmation)".utf8))
+            }
+        }
+    }
 
     static let minCooldown: TimeInterval = 60
 
@@ -28,9 +47,10 @@ final class MessagesSyncCoordinator {
     private let ownerProvider: (Analytics) -> MessageOwner?
 
     private let deviceTokenProvider: () -> String?
+    private let inboxFence: (String, String) -> InboxFence?
 
     private let stateQueue = DispatchQueue(label: "com.hightouch.messages.sync.coordinator")
-    private var inFlightOwner: MessageOwner?
+    private var inFlightScope: Scope?
     private var inFlightCompletions: [Completion] = []
     /// Re-resolves the owner when it starts.
     private var queuedFollowUp: (force: Bool, updatesCooldown: Bool, completions: [Completion])?
@@ -42,7 +62,8 @@ final class MessagesSyncCoordinator {
         client: MessagesHTTPClient? = nil,
         userDefaults: UserDefaults = .standard,
         ownerProvider: @escaping (Analytics) -> MessageOwner? = MessageOwner.current,
-        deviceTokenProvider: @escaping () -> String? = { HightouchPush.deviceTokenHex }
+        deviceTokenProvider: @escaping () -> String? = { HightouchPush.deviceTokenHex },
+        inboxFence: @escaping (String, String) -> InboxFence? = HightouchPush.inboxFence(userId:token:)
     ) {
         self.analytics = analytics
         self.config = config
@@ -51,6 +72,7 @@ final class MessagesSyncCoordinator {
         self.userDefaults = userDefaults
         self.ownerProvider = ownerProvider
         self.deviceTokenProvider = deviceTokenProvider
+        self.inboxFence = inboxFence
     }
 
     static func shouldSync(lastSyncedAt: TimeInterval, now: TimeInterval, cooldown: TimeInterval, force: Bool) -> Bool {
@@ -59,8 +81,8 @@ final class MessagesSyncCoordinator {
     }
 
     /// `completion` always runs on the main queue. Skipped syncs report an empty success.
-    /// `updatesCooldown: false` leaves the cooldown unstamped, for a sync whose response may be
-    /// incomplete (see `HightouchMessages.identityDidChange()`).
+    /// `updatesCooldown: false` leaves legacy identity syncs unstamped. Mobile identity
+    /// syncs already require confirmation and are safe to count toward the cooldown.
     func sync(force: Bool, updatesCooldown: Bool = true, completion: Completion?) {
         stateQueue.async {
             self.begin(force: force, updatesCooldown: updatesCooldown, completions: completion.map { [$0] } ?? [])
@@ -76,14 +98,18 @@ final class MessagesSyncCoordinator {
             return
         }
 
-        // The gateway always answers an anonymous id with an empty inbox.
-        guard let owner = ownerProvider(analytics), owner.kind == .userId else {
+        // Even a forced sync must not reconcile the empty inbox the gateway returns
+        // for an anonymous owner or a token that hasn't been linked to this user yet.
+        guard let owner = ownerProvider(analytics), owner.kind == .userId,
+              let deviceToken = deviceTokenProvider(), !deviceToken.isEmpty,
+              let fence = inboxFence(owner.id, deviceToken) else {
             deliver(.success(HightouchMessagesChange()), to: completions)
             return
         }
+        let scope = Scope(owner: owner, deviceToken: deviceToken, fence: fence)
 
-        if let inFlightOwner = inFlightOwner {
-            if inFlightOwner == owner && !force {
+        if let inFlightScope = inFlightScope {
+            if !force && inFlightScope.cooldownKey == scope.cooldownKey {
                 inFlightCompletions += completions
             } else {
                 let pending = queuedFollowUp
@@ -94,7 +120,7 @@ final class MessagesSyncCoordinator {
             return
         }
 
-        let lastSyncedAt = userDefaults.string(forKey: MessagesSyncCoordinator.lastSyncedOwnerDefaultsKey) == owner.storageKey
+        let lastSyncedAt = userDefaults.string(forKey: MessagesSyncCoordinator.lastSyncedOwnerDefaultsKey) == scope.cooldownKey
             ? userDefaults.double(forKey: MessagesSyncCoordinator.lastSyncedAtDefaultsKey)
             : 0
         guard MessagesSyncCoordinator.shouldSync(
@@ -107,33 +133,43 @@ final class MessagesSyncCoordinator {
             return
         }
 
-        // The gateway requires a registered device token.
-        guard let deviceToken = deviceTokenProvider(), !deviceToken.isEmpty else {
-            deliver(.success(HightouchMessagesChange()), to: completions)
-            return
-        }
-
-        inFlightOwner = owner
+        inFlightScope = scope
         inFlightCompletions = completions
-        performFetch(owner: owner, deviceToken: deviceToken, updatesCooldown: updatesCooldown, retriesRemaining: 1)
+        performFetch(scope: scope, updatesCooldown: updatesCooldown || fence != .legacy, retriesRemaining: 1)
     }
 
-    private func performFetch(owner: MessageOwner, deviceToken: String, updatesCooldown: Bool, retriesRemaining: Int) {
-        guard analytics.enabled, analytics.dataCollectionEnabled else {
+    /// Also called on the Core Data writer. Read only the live gates and identity
+    /// snapshots here; don't synchronously dispatch back to the coordinator.
+    private func isCurrent(_ scope: Scope) -> Bool {
+        guard analytics.enabled, analytics.dataCollectionEnabled else { return false }
+        if case .mobile = scope.fence {
+            guard let owner = ownerProvider(analytics), owner.kind == .userId,
+                  owner.id.utf8.elementsEqual(scope.owner.id.utf8),
+                  deviceTokenProvider() == scope.deviceToken else { return false }
+        }
+        return inboxFence(scope.owner.id, scope.deviceToken) == scope.fence
+    }
+
+    private func performFetch(scope: Scope, updatesCooldown: Bool, retriesRemaining: Int) {
+        guard isCurrent(scope) else {
             finish(.success(HightouchMessagesChange()))
             return
         }
-        client.fetchMessages(owner: owner, deviceToken: deviceToken) { [weak self] result in
+        client.fetchMessages(owner: scope.owner, deviceToken: scope.deviceToken) { [weak self] result in
             guard let self = self else { return }
+            guard self.isCurrent(scope) else {
+                self.finish(.success(HightouchMessagesChange()))
+                return
+            }
             switch result {
             case .success(let response):
-                self.handleFetchSuccess(response, owner: owner, updatesCooldown: updatesCooldown)
+                self.handleFetchSuccess(response, scope: scope, updatesCooldown: updatesCooldown)
             case .failure(let error):
                 if retriesRemaining > 0, MessagesSyncCoordinator.isRetryable(error) {
                     let delay = TimeInterval.random(in: MessagesSyncCoordinator.retryDelayRange)
                     DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
                         self.performFetch(
-                            owner: owner, deviceToken: deviceToken,
+                            scope: scope,
                             updatesCooldown: updatesCooldown, retriesRemaining: retriesRemaining - 1
                         )
                     }
@@ -153,7 +189,7 @@ final class MessagesSyncCoordinator {
         return true
     }
 
-    private func handleFetchSuccess(_ response: MessagesFetchResponse, owner: MessageOwner, updatesCooldown: Bool) {
+    private func handleFetchSuccess(_ response: MessagesFetchResponse, scope: Scope, updatesCooldown: Bool) {
         if response.malformedCount > 0 {
             let error = MalformedMessagesError(count: response.malformedCount)
             analytics.reportInternalError(error)
@@ -166,15 +202,21 @@ final class MessagesSyncCoordinator {
 
         // The server still returns dismissed messages; a closure so the log is read on the write
         // queue, in order with dismissals' deletes.
-        store.reconcile(response.messages, owner: owner, maxStoredMessages: config.maxStoredMessages, suppressing: {
-            HightouchMessages.dismissedIds(owner: owner)
-        }) { [weak self] result in
+        store.reconcile(
+            response.messages, owner: scope.owner, maxStoredMessages: config.maxStoredMessages,
+            isStillCurrent: { [weak self] in self?.isCurrent(scope) == true },
+            suppressing: { HightouchMessages.dismissedIds(owner: scope.owner) }
+        ) { [weak self] result in
             guard let self = self else { return }
+            guard self.isCurrent(scope) else {
+                self.finish(.success(HightouchMessagesChange()))
+                return
+            }
             switch result {
             case .success(let outcome):
                 if updatesCooldown {
                     self.userDefaults.set(Date().timeIntervalSince1970, forKey: MessagesSyncCoordinator.lastSyncedAtDefaultsKey)
-                    self.userDefaults.set(owner.storageKey, forKey: MessagesSyncCoordinator.lastSyncedOwnerDefaultsKey)
+                    self.userDefaults.set(scope.cooldownKey, forKey: MessagesSyncCoordinator.lastSyncedOwnerDefaultsKey)
                 }
 
                 let change = HightouchMessagesChange(
@@ -186,6 +228,9 @@ final class MessagesSyncCoordinator {
                     HightouchMessages.notifyChange(change)
                 }
                 self.finish(.success(change))
+            case .failure(is MessageStore.StaleReconciliation):
+                // The gate may already have reopened. A skipped write never counts as a sync.
+                self.finish(.success(HightouchMessagesChange()))
             case .failure(let error):
                 self.analytics.reportInternalError(error)
                 self.finish(.failure(error))
@@ -197,7 +242,7 @@ final class MessagesSyncCoordinator {
         stateQueue.async {
             let completions = self.inFlightCompletions
             self.inFlightCompletions = []
-            self.inFlightOwner = nil
+            self.inFlightScope = nil
             self.deliver(result, to: completions)
 
             if let followUp = self.queuedFollowUp {

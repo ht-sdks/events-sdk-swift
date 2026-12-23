@@ -70,3 +70,48 @@ enum ConsentRequest {
         }
     }
 }
+
+@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
+public extension HightouchPush {
+    /// Read a profile's preference. A full read requires a verified JWT.
+    static func getSubscription(
+        profileId: String, topicId: String, jwt: String? = nil
+    ) async -> HightouchPushSubscriptionResult {
+        await performConsent(.profileRead(profileId: profileId, topicId: topicId, jwt: jwt))
+    }
+
+    /// Prepare a choice without reading the profile's preference.
+    static func prepareSubscriptionUpdate(
+        profileId: String, topicId: String, jwt: String? = nil
+    ) async -> HightouchPushSubscriptionResult {
+        await performConsent(.prepare(profileId: profileId, topicId: topicId, jwt: jwt))
+    }
+
+    /// Save the profile choice the user saw or one prepared for a blind change.
+    static func updateSubscription(
+        _ choice: HightouchPushSubscriptionChoice, status: HightouchPushSubscriptionStatus, jwt: String? = nil
+    ) async -> HightouchPushSubscriptionResult {
+        guard let profileId = choice.profileId else { return .needsVersion(.mismatched) }
+        return await performConsent(.profileWrite(profileId: profileId, topicId: choice.topicId,
+                                                  status: status, version: choice.version, jwt: jwt))
+    }
+
+    /// Read the preference for this installation's current guest session.
+    static func getGuestSubscription(topicId: String) async -> HightouchPushSubscriptionResult {
+        await performConsent(.guestRead(topicId: topicId))
+    }
+
+    /// Save the choice from the displayed guest preference.
+    static func updateGuestSubscription(
+        _ choice: HightouchPushSubscriptionChoice, status: HightouchPushSubscriptionStatus
+    ) async -> HightouchPushSubscriptionResult {
+        guard choice.profileId == nil else { return .needsVersion(.mismatched) }
+        return await performConsent(.guestWrite(topicId: choice.topicId, status: status, version: choice.version))
+    }
+
+    private static func performConsent(_ request: ConsentRequest) async -> HightouchPushSubscriptionResult {
+        await withCheckedContinuation { continuation in
+            submitConsent(request) { continuation.resume(returning: $0) }
+        }
+    }
+}

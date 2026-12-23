@@ -1,5 +1,10 @@
 import Foundation
 
+enum InboxFence: Equatable {
+    case legacy
+    case mobile(confirmation: String)
+}
+
 struct MobileSession: Codable {
     var id = mobileID()
     let userId: String
@@ -88,10 +93,10 @@ struct MobileRecord: Codable {
         return snapshot == nil ? .registrationRequired : .pending(userId: session.userId, error: authBlock)
     }
 
-    func inboxFence(userId: String, token: String) -> String? {
+    func inboxFence(userId: String, token: String) -> InboxFence? {
         guard !wipe, snapshot?.providerStatus == .active, let session, session.matches(userId), let link = confirmed,
               let ack = acknowledged, observed?.value == token, observed?.hash == ack.hash else { return nil }
-        return [deviceId, session.id, link.key, ack.hash].joined(separator: ":")
+        return .mobile(confirmation: [deviceId, session.id, link.key, ack.hash].joined(separator: ":"))
     }
 
     mutating func setSession(_ user: MobileSession?) {

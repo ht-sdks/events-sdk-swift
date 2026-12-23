@@ -19,8 +19,9 @@ extension HightouchMessages {
     ///
     /// Completes with `.unchanged` and makes no network call when data collection is off (see
     /// `HightouchPush.setDataCollectionEnabled(_:)`), or there's no user, no store, or no
-    /// registered APNs token. `completion` is delivered on the main queue. `force: true` bypasses
-    /// `HightouchMessagesConfig.foregroundSyncCooldown`.
+    /// registered APNs token. In mobile mode the server must also have confirmed the current
+    /// user's link and token. `completion` is delivered on the main queue. `force: true` bypasses
+    /// only `HightouchMessagesConfig.foregroundSyncCooldown`.
     public static func sync(force: Bool = false, completion: ((HightouchSyncOutcome) -> Void)? = nil) {
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
         syncInternal(force: force, completion: completion)
@@ -37,10 +38,9 @@ extension HightouchMessages {
         #endif
     }
 
-    /// Not forced: the cooldown is per user, so a new identity syncs immediately. The gateway only
-    /// answers once it has linked the device token to the new user, which happens asynchronously
-    /// after the token re-registration, so this sync doesn't stamp the cooldown: an early, empty
-    /// response mustn't hold off the next foreground sync.
+    /// Legacy registration is asynchronous, so an early, empty response mustn't hold off
+    /// the next foreground sync. Mobile calls this on both link and token confirmation;
+    /// the coordinator waits for both and scopes the cooldown to that confirmation.
     static func identityDidChange() {
         #if canImport(CoreData) && (os(iOS) || os(macOS) || targetEnvironment(macCatalyst))
         syncInternal(force: false, updatesCooldown: false, completion: nil)
