@@ -82,13 +82,13 @@ struct ConsentBinding: Hashable {
     enum Subject: Hashable {
         // Swift String equality would conflate canonically equivalent profile IDs.
         case profile(Data)
-        case guest(deviceId: String, linkVersion: Int)
+        case guest(linkVersion: Int)
     }
 
     let epoch: UUID
     let environmentKey: String
     let sessionId: String?
-    let generation: String
+    let deviceId: String
     let subject: Subject
     let topicId: String
 }

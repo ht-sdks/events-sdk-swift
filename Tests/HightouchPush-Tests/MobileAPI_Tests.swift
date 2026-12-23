@@ -17,7 +17,7 @@ final class MobileAPI_Tests: XCTestCase {
     private let base = "https://api.us-east-1.hightouch.com/v1/mobile"
 
     private var credential: InstallationCredential {
-        InstallationCredential(deviceId: device, generation: key, secret: secret)
+        InstallationCredential(deviceId: device, secret: secret)
     }
 
     private func wire(_ request: MobileRequest, jwt: String?) throws -> URLRequest {
@@ -289,7 +289,7 @@ final class MobileAPI_Tests: XCTestCase {
     }
 
     func testConsentVersionIdentityAndSharedUse() {
-        let binding = ConsentBinding(epoch: UUID(), environmentKey: "test", sessionId: "session", generation: key,
+        let binding = ConsentBinding(epoch: UUID(), environmentKey: "test", sessionId: "session", deviceId: device,
                                      subject: .profile(Data("U".utf8)), topicId: topic)
         let original = HightouchPushSubscriptionChoice(profileId: "U", topicId: topic, externalVersion: "opaque")
         let copy = original
