@@ -11,7 +11,6 @@ final class InstallationStore_Tests: XCTestCase {
         let first = try InstallationCredential.mint()
         let second = try InstallationCredential.mint()
         XCTAssertNotEqual(first.deviceId, second.deviceId)
-        XCTAssertNotEqual(first.generation, second.generation)
         XCTAssertTrue(first.secret != second.secret)
         let id = try XCTUnwrap(UUID(uuidString: first.deviceId))
         XCTAssertEqual(id.uuidString.lowercased(), first.deviceId)
@@ -28,11 +27,20 @@ final class InstallationStore_Tests: XCTestCase {
         XCTAssertFalse(String(reflecting: InstallationResolution.existing(first)).contains(first.secret))
     }
 
+    func testPreviousCredentialDecodesWithoutReissuingOrWritingTheExtraMarker() throws {
+        let credential = try InstallationCredential.mint()
+        let data = try JSONEncoder().encode(credential)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(fields["generation"])
+        fields["generation"] = UUID().uuidString.lowercased()
+        XCTAssertEqual(try InstallationCredential.decodeStored(JSONSerialization.data(withJSONObject: fields)), credential)
+    }
+
     func testCorruptOrNoncanonicalCredentialsAreNeverTreatedAsMissing() throws {
         let valid = try JSONEncoder().encode(InstallationCredential.mint())
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: valid) as? [String: Any])
         let invalidValues: [(String, Any)] = [
-            ("v", 2), ("deviceId", "bad"), ("generation", ""),
+            ("v", 2), ("deviceId", "bad"),
             ("deviceId", "123E4567-E89B-42D3-A456-426614174000"),
             ("deviceId", "123e4567-e89b-12d3-a456-426614174000"),
             ("deviceId", "123e4567-e89b-42d3-0456-426614174000"),

@@ -7,14 +7,14 @@ final class InstallationResolver_Tests: XCTestCase {
 
     func testFirstLaunchThenNormalLaunch() throws {
         let resolver = InstallationResolver(store: store)
-        let result = try resolver.resolve(environment: environment, deviceId: nil, generation: nil, retired: false)
+        let result = try resolver.resolve(environment: environment, deviceId: nil, retired: false)
         guard case let .created(credential, false) = result else { return XCTFail("Expected a first install") }
         XCTAssertEqual(try store.read(environment.key), credential)
         let restored = try InstallationResolver(store: store).resolve(environment: environment,
-            deviceId: credential.deviceId, generation: credential.generation, retired: false)
+            deviceId: credential.deviceId, retired: false)
         XCTAssertEqual(restored, .existing(credential))
         let other = try MobileEnvironment(appId: environment.appId, region: .awsUsEast2)
-        let independent = try resolver.resolve(environment: other, deviceId: nil, generation: nil, retired: false)
+        let independent = try resolver.resolve(environment: other, deviceId: nil, retired: false)
         guard case let .created(otherCredential, false) = independent else { return XCTFail("Expected isolation") }
         XCTAssertNotEqual(otherCredential.deviceId, credential.deviceId)
         XCTAssertEqual(try store.read(environment.key), credential)
@@ -22,19 +22,13 @@ final class InstallationResolver_Tests: XCTestCase {
 
     func testCrashBeforeRecordOrMismatchedMarkerRotatesWholeCredential() throws {
         let orphan = try InstallationCredential.mint()
-        let markers: [(String?, String?)] = [
-            (nil, nil),
-            (UUID().uuidString, orphan.generation),
-            (orphan.deviceId, UUID().uuidString)
-        ]
-        for (id, generation) in markers {
+        for id in [nil, UUID().uuidString.lowercased()] {
             let store = InMemoryInstallationStore()
             try store.add(orphan, for: environment.key)
             let result = try InstallationResolver(store: store).resolve(environment: environment,
-                deviceId: id, generation: generation, retired: false)
+                deviceId: id, retired: false)
             guard case let .created(fresh, true) = result else { return XCTFail("Expected reinstall") }
             XCTAssertNotEqual(fresh.deviceId, orphan.deviceId)
-            XCTAssertNotEqual(fresh.generation, orphan.generation)
             XCTAssertTrue(fresh.secret != orphan.secret)
             XCTAssertEqual(try store.read(environment.key), fresh)
         }
@@ -43,30 +37,25 @@ final class InstallationResolver_Tests: XCTestCase {
     func testMissingCredentialWithMarkerNeverReenrolls() throws {
         let resolver = InstallationResolver(store: store)
         for retired in [false, true] {
-            let result = try resolver.resolve(environment: environment, deviceId: UUID().uuidString,
-                generation: UUID().uuidString, retired: retired)
+            let result = try resolver.resolve(environment: environment, deviceId: UUID().uuidString, retired: retired)
             XCTAssertEqual(result, retired ? .retired : .missing)
             XCTAssertNil(try store.read(environment.key))
         }
     }
 
-    func testTombstoneCleansUpOnlyMatchingGenerationAndNeverMints() throws {
+    func testTombstoneCleansUpOnlyMatchingDeviceAndNeverMints() throws {
         let resolver = InstallationResolver(store: store)
         let item = try InstallationCredential.mint()
         try store.add(item, for: environment.key)
-        XCTAssertEqual(try resolver.resolve(environment: environment, deviceId: item.deviceId,
-            generation: UUID().uuidString, retired: true), .retired)
-        XCTAssertEqual(try store.read(environment.key), item)
-        XCTAssertEqual(try resolver.resolve(environment: environment, deviceId: UUID().uuidString,
-            generation: item.generation, retired: true), .retired)
-        XCTAssertEqual(try store.read(environment.key), item)
+        for id in [nil, UUID().uuidString.lowercased()] {
+            XCTAssertEqual(try resolver.resolve(environment: environment, deviceId: id, retired: true), .retired)
+            XCTAssertEqual(try store.read(environment.key), item)
+        }
         for _ in 0..<2 {
-            XCTAssertEqual(try resolver.resolve(environment: environment, deviceId: item.deviceId,
-                generation: item.generation, retired: true), .retired)
+            XCTAssertEqual(try resolver.resolve(environment: environment, deviceId: item.deviceId, retired: true), .retired)
             XCTAssertNil(try store.read(environment.key))
         }
-        XCTAssertEqual(try resolver.resolve(environment: environment, deviceId: nil,
-            generation: nil, retired: true), .retired)
+        XCTAssertEqual(try resolver.resolve(environment: environment, deviceId: nil, retired: true), .retired)
         XCTAssertNil(try store.read(environment.key))
     }
 
@@ -89,8 +78,7 @@ final class InstallationResolver_Tests: XCTestCase {
                 store.failure = (operations.last!, failure)
                 let resolver = InstallationResolver(store: store)
                 XCTAssertThrowsError(try resolver.resolve(environment: environment,
-                    deviceId: retired ? old.deviceId : nil, generation: retired ? old.generation : nil,
-                    retired: retired)) {
+                    deviceId: retired ? old.deviceId : nil, retired: retired)) {
                     XCTAssertEqual($0 as? InstallationStoreError, failure)
                 }
                 XCTAssertEqual(store.operations, operations)
@@ -107,10 +95,24 @@ final class InstallationResolver_Tests: XCTestCase {
             store.ignoreWrites = true
             let resolver = InstallationResolver(store: store)
             XCTAssertThrowsError(try resolver.resolve(environment: environment,
-                deviceId: nil, generation: nil, retired: false)) {
+                deviceId: nil, retired: false)) {
                 XCTAssertEqual($0 as? InstallationStoreError, .verificationFailed)
             }
             XCTAssertEqual(store.operations, [.read, item == nil ? .add : .update, .verify])
+        }
+    }
+
+    func testReadBackWithMatchingDeviceButWrongSecretFailsClosed() throws {
+        let old = try InstallationCredential.mint()
+        for item in [nil, old] {
+            let store = ScriptedStore()
+            store.item = item
+            store.verificationSecret = old.secret
+            XCTAssertThrowsError(try InstallationResolver(store: store).resolve(
+                environment: environment, deviceId: nil, retired: false
+            )) {
+                XCTAssertEqual($0 as? InstallationStoreError, .verificationFailed)
+            }
         }
     }
 }
@@ -121,6 +123,7 @@ private final class ScriptedStore: InstallationStoring {
     var failure: (Operation, InstallationStoreError)?
     var item: InstallationCredential?
     var ignoreWrites = false
+    var verificationSecret: String?
 
     private func record(_ operation: Operation) throws {
         operations.append(operation)
@@ -129,6 +132,9 @@ private final class ScriptedStore: InstallationStoring {
 
     func read(_ key: String) throws -> InstallationCredential? {
         try record(operations.isEmpty ? .read : .verify)
+        if operations.last == .verify, let item, let verificationSecret {
+            return InstallationCredential(deviceId: item.deviceId, secret: verificationSecret, createdAt: item.createdAt)
+        }
         return item
     }
 

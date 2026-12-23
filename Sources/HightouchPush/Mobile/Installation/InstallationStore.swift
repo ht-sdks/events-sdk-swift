@@ -36,11 +36,10 @@ enum InstallationResolution: Equatable {
 struct InstallationResolver {
     let store: InstallationStoring
 
-    func resolve(environment: MobileEnvironment, deviceId: String?, generation: String?,
-                 retired: Bool) throws -> InstallationResolution {
+    func resolve(environment: MobileEnvironment, deviceId: String?, retired: Bool) throws -> InstallationResolution {
         let key = environment.key
         let stored = try store.read(key)
-        if let stored, stored.deviceId == deviceId, stored.generation == generation {
+        if let stored, stored.deviceId == deviceId {
             if retired {
                 try store.delete(key)
                 return .retired
@@ -48,7 +47,7 @@ struct InstallationResolver {
             return .existing(stored)
         }
         if retired { return .retired }
-        if stored == nil && (deviceId != nil || generation != nil) { return .missing }
+        if stored == nil && deviceId != nil { return .missing }
 
         let fresh = try InstallationCredential.mint()
         if stored != nil {
