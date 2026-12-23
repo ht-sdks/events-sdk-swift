@@ -1,7 +1,38 @@
 import Foundation
 
+/// Keep this choice with the displayed preference, or prepare it before a blind change.
+/// Copies share one use and compare equal. Independent reads and imports are distinct,
+/// even when the server returns the same opaque value.
+public struct HightouchPushSubscriptionChoice: Sendable, Equatable, CustomStringConvertible {
+    public let topicId: String
+    /// `nil` for a guest choice, which can only be used on its original installation.
+    public let profileId: String?
+    let version: HightouchPushConsentVersion
+
+    public var description: String { "HightouchPushSubscriptionChoice(<redacted>)" }
+
+    /// Import a profile version from Consent Center batch-get. The server checks
+    /// its original scope and issuance time. Never import a guest version.
+    public init(profileId: String, topicId: String, externalVersion: String) {
+        self.profileId = profileId
+        self.topicId = topicId
+        version = .init(external: externalVersion)
+    }
+
+    init(_ value: String, for binding: ConsentBinding, now: Date) {
+        topicId = binding.topicId
+        switch binding.subject {
+        case .profile(let bytes): profileId = String(decoding: bytes, as: UTF8.self)
+        case .guest: profileId = nil
+        }
+        version = .init(value, for: binding, now: now)
+    }
+}
+
 /// An opaque, single-use precondition. Keep it with the choice the user saw.
-public struct HightouchPushConsentVersion: Sendable, Equatable, CustomStringConvertible {
+/// Copies compare equal and share one use. Separate reads or imports create
+/// distinct handles, even for the same underlying server value.
+struct HightouchPushConsentVersion: Sendable, Equatable, CustomStringConvertible {
     // Copies share one use. An imported version can reach different engine queues
     // before its first use, so bind it under the same lock as the consumed flag.
     private final class Usage: @unchecked Sendable {
@@ -13,9 +44,9 @@ public struct HightouchPushConsentVersion: Sendable, Equatable, CustomStringConv
     let value: String
     private let usage = Usage()
 
-    public var description: String { "HightouchPushConsentVersion(<redacted>)" }
+    var description: String { "HightouchPushConsentVersion(<redacted>)" }
 
-    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.usage === rhs.usage }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.usage === rhs.usage }
 
     init(_ value: String, for binding: ConsentBinding, now: Date) {
         self.value = value
@@ -24,7 +55,7 @@ public struct HightouchPushConsentVersion: Sendable, Equatable, CustomStringConv
 
     /// Import a profile consent version from Consent Center batch-get.
     /// The server checks its original issuance time and scope.
-    public init(external: String) {
+    init(external: String) {
         value = external
     }
 

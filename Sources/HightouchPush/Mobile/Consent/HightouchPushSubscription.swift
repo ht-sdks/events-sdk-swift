@@ -1,19 +1,21 @@
-public enum HightouchPushSubscriptionStatus: String, Sendable {
+public enum HightouchPushSubscriptionStatus: String, Codable, Sendable {
     case subscribed
     case unsubscribed
 }
 
+/// Equality includes the identity of the single-use version. Separate reads can
+/// compare unequal even when they display the same preference.
 public struct HightouchPushSubscription: Sendable, Equatable {
-    public enum Source: String, Sendable {
+    public enum Source: String, Codable, Sendable {
         case `default`
         case explicit
     }
 
-    public let topicId: String
+    public var topicId: String { choice.topicId }
     public let status: HightouchPushSubscriptionStatus
     public let source: Source
-    /// Pass this exact version back when saving the choice displayed to the user.
-    public let version: HightouchPushConsentVersion
+    /// Pass this exact choice back when saving what was displayed.
+    public let choice: HightouchPushSubscriptionChoice
 }
 
 public enum HightouchPushConsentVersionReason: Sendable, Equatable {
@@ -24,9 +26,11 @@ public enum HightouchPushConsentVersionReason: Sendable, Equatable {
     case invalidated
 }
 
+/// Results containing a version or subscription compare by version identity,
+/// not just the displayed preference or the underlying server value.
 public enum HightouchPushSubscriptionResult: Sendable, Equatable {
     case loaded(HightouchPushSubscription)
-    case prepared(HightouchPushConsentVersion)
+    case prepared(HightouchPushSubscriptionChoice)
     case saved(HightouchPushSubscription)
     /// The write completed but the server cannot disclose the resulting preference.
     case savedUnverified(warning: HightouchPushJWTError?)

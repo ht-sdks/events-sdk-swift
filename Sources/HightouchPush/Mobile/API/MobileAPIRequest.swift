@@ -1,54 +1,26 @@
 import Foundation
-import CoreFoundation
 import Hightouch
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
 
-enum MobileOperation: String, Codable, CaseIterable {
+enum MobileOperation: String, Codable, CaseIterable, Sendable {
     case register, token, intent, link, logout, wipe, state
     case guestRead, guestWrite, profileRead, profileWrite
 
-    fileprivate struct Route {
-        let method: String
-        let path: String
-        let required: Set<String>
-        let optional: Set<String>
-
-        init(_ method: String, _ path: String, _ required: Set<String>, optional: Set<String> = []) {
-            self.method = method
-            self.path = path
-            self.required = required
-            self.optional = optional
-        }
-    }
-
-    fileprivate var route: Route {
-        let session: Set<String> = ["deviceId", "expectedLinkVersion"]
-        let choice: Set<String> = ["topicId", "expectedConsentVersion", "consentStatus"]
+    fileprivate var route: (method: String, path: String) {
         switch self {
-        case .register:
-            return Route("POST", "devices", ["deviceId", "token", "platform"], optional: ["metadata", "startLinkIntent"])
-        case .token:
-            return Route("PUT", "devices/token", ["deviceId", "token", "expectedTokenVersion"], optional: ["metadata"])
-        case .intent:
-            return Route("PUT", "devices/link-intent", session)
-        case .link:
-            return Route("PUT", "devices/link", session.union(["intentRequestId", "userId"]))
-        case .logout:
-            return Route("DELETE", "devices/link", session, optional: ["cancelIntent"])
-        case .wipe:
-            return Route("DELETE", "devices", session)
-        case .state:
-            return Route("POST", "devices/state", ["deviceId"], optional: ["requestId"])
-        case .guestRead:
-            return Route("POST", "devices/subscriptions/read", session.union(["topicId"]))
-        case .guestWrite:
-            return Route("PUT", "devices/subscriptions", session.union(choice))
-        case .profileRead:
-            return Route("POST", "subscriptions/read", ["profileId", "topicId"], optional: ["intentOnly"])
-        case .profileWrite:
-            return Route("PUT", "subscriptions", choice.union(["profileId"]))
+        case .register: return ("POST", "devices")
+        case .token: return ("PUT", "devices/token")
+        case .intent: return ("PUT", "devices/link-intent")
+        case .link: return ("PUT", "devices/link")
+        case .logout: return ("DELETE", "devices/link")
+        case .wipe: return ("DELETE", "devices")
+        case .state: return ("POST", "devices/state")
+        case .guestRead: return ("POST", "devices/subscriptions/read")
+        case .guestWrite: return ("PUT", "devices/subscriptions")
+        case .profileRead: return ("POST", "subscriptions/read")
+        case .profileWrite: return ("PUT", "subscriptions")
         }
     }
 
@@ -67,19 +39,47 @@ enum MobileRequestError: Error {
 }
 
 /// In-memory wire inputs. Credentials are supplied only at send time.
-struct MobileRequest: CustomStringConvertible {
+struct MobileRequest: Sendable, CustomStringConvertible {
+    enum Payload: Sendable, CustomStringConvertible {
+        case register(Register)
+        case token(Token)
+        case intent(Session)
+        case link(Link)
+        case logout(Logout)
+        case wipe(Session)
+        case state(State)
+        case guestRead(GuestRead)
+        case guestWrite(GuestWrite)
+        case profileRead(ProfileRead)
+        case profileWrite(ProfileWrite)
+
+        var description: String { "MobileRequest.Payload(<redacted>)" }
+    }
+
+    let payload: Payload
     let operation: MobileOperation
     let key: String?
     let body: Data?
-    private let fields: [String: Any]
-    var bodyFields: [String: Any] { body == nil ? [:] : fields }
-
-    private static let maxBodySize = 16 * 1024
+    private let deviceId: String?
 
     var description: String { "MobileRequest(\(operation.rawValue))" }
 
-    init(operation: MobileOperation, key: String? = nil, fields: [String: Any]) throws {
-        self.operation = operation
+    init(_ payload: Payload, key: String? = nil) throws {
+        self.payload = payload
+        switch payload {
+        case .register(let value): (operation, deviceId, body) = (.register, value.deviceId, try Self.encode(value))
+        case .token(let value): (operation, deviceId, body) = (.token, value.deviceId, try Self.encode(value))
+        case .intent(let value): (operation, deviceId, body) = (.intent, value.deviceId, try Self.encode(value))
+        case .link(let value): (operation, deviceId, body) = (.link, value.deviceId, try Self.encode(value))
+        case .logout(let value): (operation, deviceId, body) = (.logout, value.deviceId, nil)
+        case .wipe(let value): (operation, deviceId, body) = (.wipe, value.deviceId, nil)
+        case .state(let value): (operation, deviceId, body) = (.state, value.deviceId, try Self.encode(value))
+        case .guestRead(let value): (operation, deviceId, body) = (.guestRead, value.deviceId, try Self.encode(value))
+        case .guestWrite(let value): (operation, deviceId, body) = (.guestWrite, value.deviceId, try Self.encode(value))
+        case .profileRead(let value): (operation, deviceId, body) = (.profileRead, nil, try Self.encode(value))
+        case .profileWrite(let value): (operation, deviceId, body) = (.profileWrite, nil, try Self.encode(value))
+        }
+
         if operation.isLifecycleWrite {
             self.key = try Self.uuid(key ?? UUID().uuidString)
         } else {
@@ -87,84 +87,41 @@ struct MobileRequest: CustomStringConvertible {
             self.key = nil
         }
 
-        self.fields = try Self.validated(fields, for: operation)
-        if operation.route.method == "DELETE" {
-            body = nil
-        } else {
-            guard JSONSerialization.isValidJSONObject(self.fields) else { throw MobileRequestError.invalidRequest }
-            let bytes = try JSONSerialization.data(withJSONObject: self.fields, options: [.sortedKeys])
-            guard bytes.count <= Self.maxBodySize else { throw MobileRequestError.payloadTooLarge }
-            body = bytes
-        }
+        if let body, body.count > 16 * 1024 { throw MobileRequestError.payloadTooLarge }
     }
 
-    private static func validated(_ fields: [String: Any], for operation: MobileOperation) throws -> [String: Any] {
-        let route = operation.route
-        var input = fields
-        if operation == .logout, let cancel = input["cancelIntent"], (cancel as? String?) == .some(nil) {
-            input.removeValue(forKey: "cancelIntent")
-        }
-        guard route.required.isSubset(of: input.keys),
-              Set(input.keys).isSubset(of: route.required.union(route.optional)) else {
-            throw MobileRequestError.invalidRequest
-        }
-        for (name, value) in input {
-            switch name {
-            case "deviceId", "intentRequestId", "requestId", "cancelIntent", "topicId":
-                input[name] = try Self.uuid(value, device: name == "deviceId")
-            case "expectedLinkVersion", "expectedTokenVersion":
-                guard let version = value as? Int, !Self.isBoolean(value),
-                      (0...9_007_199_254_740_991).contains(Int64(version)) else { throw MobileRequestError.invalidRequest }
-            case "startLinkIntent", "intentOnly":
-                guard Self.isBoolean(value) else { throw MobileRequestError.invalidRequest }
-            case "platform":
-                guard value as? String == "ios" else { throw MobileRequestError.invalidRequest }
-            case "token":
-                guard let token = value as? String, token.utf8.count.isMultiple(of: 2), isLowercaseHex(token) else {
-                    throw MobileRequestError.invalidRequest
-                }
-            case "userId", "profileId":
-                guard let id = value as? String, validMobileUser(id) else { throw MobileRequestError.invalidRequest }
-            case "expectedConsentVersion":
-                guard let version = value as? String, !version.isEmpty else { throw MobileRequestError.invalidRequest }
-            case "consentStatus":
-                guard let status = value as? String, ["subscribed", "unsubscribed"].contains(status) else {
-                    throw MobileRequestError.invalidRequest
-                }
-            case "metadata":
-                input[name] = try Self.metadata(value)
-            default:
-                throw MobileRequestError.invalidRequest
-            }
-        }
-
-        return input
+    private static func encode(_ value: some Encodable) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(value)
     }
 
-    private static func uuid(_ value: Any, device: Bool = false) throws -> String {
-        guard let text = value as? String, let id = UUID(uuidString: text), text.uppercased() == id.uuidString,
+    private static func uuid(_ text: String, device: Bool = false) throws -> String {
+        guard let id = UUID(uuidString: text), text.uppercased() == id.uuidString,
               !device || isUUIDv4(id) else {
             throw MobileRequestError.invalidRequest
         }
         return id.uuidString.lowercased()
     }
 
-    static func isBoolean(_ value: Any) -> Bool {
-        guard let number = value as? NSNumber else { return false }
-        return CFGetTypeID(number) == CFBooleanGetTypeID()
+    private static func version(_ value: Int) throws -> Int {
+        guard (0...9_007_199_254_740_991).contains(Int64(value)) else { throw MobileRequestError.invalidRequest }
+        return value
     }
 
-    private static func metadata(_ value: Any) throws -> [String: String] {
+    private static func validatedToken(_ token: String) throws -> String {
+        guard token.utf8.count.isMultiple(of: 2), isLowercaseHex(token) else { throw MobileRequestError.invalidRequest }
+        return token
+    }
+
+    private static func validatedMetadata(_ fields: [String: String]) throws -> [String: String] {
         let allowed: Set<String> = ["os", "osVersion", "deviceModel", "locale", "timezone", "sdkVersion", "osNotificationPermission"]
-        guard let fields = value as? [String: String], allowed.isSuperset(of: fields.keys) else {
-            throw MobileRequestError.invalidRequest
-        }
+        guard allowed.isSuperset(of: fields.keys) else { throw MobileRequestError.invalidRequest }
         return fields.filter { name, text in
             guard (1...256).contains(text.utf16.count), !hasControlCharacters(text) else { return false }
             switch name {
             case "timezone": return TimeZone(identifier: text) != nil
-            case "osNotificationPermission":
-                return ["authorized", "provisional", "ephemeral", "denied", "not_determined"].contains(text)
+            case "osNotificationPermission": return OsNotificationPermission(rawValue: text) != nil
             default: return true
             }
         }
@@ -172,7 +129,7 @@ struct MobileRequest: CustomStringConvertible {
 
     func urlRequest(environment: MobileEnvironment, credential: InstallationCredential, jwt: String?) throws -> URLRequest {
         let route = operation.route
-        guard operation.isProfile || fields["deviceId"] as? String == credential.deviceId else {
+        guard operation.isProfile || deviceId == credential.deviceId else {
             throw MobileRequestError.invalidRequest
         }
         let url = environment.baseURL.appendingPathComponent(route.path)
@@ -193,11 +150,154 @@ struct MobileRequest: CustomStringConvertible {
             result.setValue("application/json", forHTTPHeaderField: "Content-Type")
             result.httpBody = body
         } else {
-            guard let version = fields["expectedLinkVersion"] as? Int else { throw MobileRequestError.invalidRequest }
+            let version: Int
+            switch payload {
+            case .logout(let logout):
+                version = logout.expectedLinkVersion
+                result.setValue(logout.cancelIntent, forHTTPHeaderField: "X-Hightouch-Cancel-Intent")
+            case .wipe(let wipe): version = wipe.expectedLinkVersion
+            default: throw MobileRequestError.invalidRequest
+            }
             result.setValue(credential.deviceId, forHTTPHeaderField: "X-Hightouch-Device-Id")
             result.setValue(String(version), forHTTPHeaderField: "X-Hightouch-Link-Version")
-            result.setValue(fields["cancelIntent"] as? String, forHTTPHeaderField: "X-Hightouch-Cancel-Intent")
         }
         return result
+    }
+}
+
+extension MobileRequest {
+    struct Register: Encodable, Sendable {
+        let deviceId: String
+        let token: String
+        let platform = "ios"
+        let metadata: [String: String]?
+        let startLinkIntent: Bool?
+
+        init(deviceId: String, token: String, metadata: [String: String]? = nil, startLinkIntent: Bool? = nil) throws {
+            self.deviceId = try uuid(deviceId, device: true)
+            self.token = try validatedToken(token)
+            self.metadata = try metadata.map(validatedMetadata)
+            self.startLinkIntent = startLinkIntent
+        }
+    }
+
+    struct Token: Encodable, Sendable {
+        let deviceId: String
+        let token: String
+        let expectedTokenVersion: Int
+        let metadata: [String: String]?
+
+        init(deviceId: String, token: String, expectedTokenVersion: Int, metadata: [String: String]? = nil) throws {
+            self.deviceId = try uuid(deviceId, device: true)
+            self.token = try validatedToken(token)
+            self.expectedTokenVersion = try version(expectedTokenVersion)
+            self.metadata = try metadata.map(validatedMetadata)
+        }
+    }
+
+    struct Session: Encodable, Sendable {
+        let deviceId: String
+        let expectedLinkVersion: Int
+
+        init(deviceId: String, expectedLinkVersion: Int) throws {
+            self.deviceId = try uuid(deviceId, device: true)
+            self.expectedLinkVersion = try version(expectedLinkVersion)
+        }
+    }
+
+    struct Link: Encodable, Sendable {
+        let deviceId: String
+        let expectedLinkVersion: Int
+        let intentRequestId: String
+        let userId: String
+
+        init(deviceId: String, expectedLinkVersion: Int, intentRequestId: String, userId: String) throws {
+            guard validMobileUser(userId) else { throw MobileRequestError.invalidRequest }
+            self.deviceId = try uuid(deviceId, device: true)
+            self.expectedLinkVersion = try version(expectedLinkVersion)
+            self.intentRequestId = try uuid(intentRequestId)
+            self.userId = userId
+        }
+    }
+
+    struct Logout: Sendable {
+        let deviceId: String
+        let expectedLinkVersion: Int
+        let cancelIntent: String?
+
+        init(deviceId: String, expectedLinkVersion: Int, cancelIntent: String? = nil) throws {
+            self.deviceId = try uuid(deviceId, device: true)
+            self.expectedLinkVersion = try version(expectedLinkVersion)
+            self.cancelIntent = try cancelIntent.map { try uuid($0) }
+        }
+    }
+
+    struct State: Encodable, Sendable {
+        let deviceId: String
+        let requestId: String?
+
+        init(deviceId: String, requestId: String? = nil) throws {
+            self.deviceId = try uuid(deviceId, device: true)
+            self.requestId = try requestId.map { try uuid($0) }
+        }
+    }
+
+    struct GuestRead: Encodable, Sendable {
+        let deviceId: String
+        let expectedLinkVersion: Int
+        let topicId: String
+
+        init(deviceId: String, expectedLinkVersion: Int, topicId: String) throws {
+            self.deviceId = try uuid(deviceId, device: true)
+            self.expectedLinkVersion = try version(expectedLinkVersion)
+            self.topicId = try uuid(topicId)
+        }
+    }
+
+    struct GuestWrite: Encodable, Sendable {
+        let deviceId: String
+        let expectedLinkVersion: Int
+        let topicId: String
+        let consentStatus: HightouchPushSubscriptionStatus
+        let expectedConsentVersion: String
+
+        init(deviceId: String, expectedLinkVersion: Int, topicId: String,
+             consentStatus: HightouchPushSubscriptionStatus, expectedConsentVersion: String) throws {
+            guard !expectedConsentVersion.isEmpty else { throw MobileRequestError.invalidRequest }
+            self.deviceId = try uuid(deviceId, device: true)
+            self.expectedLinkVersion = try version(expectedLinkVersion)
+            self.topicId = try uuid(topicId)
+            self.consentStatus = consentStatus
+            self.expectedConsentVersion = expectedConsentVersion
+        }
+    }
+
+    struct ProfileRead: Encodable, Sendable {
+        let profileId: String
+        let topicId: String
+        let intentOnly: Bool?
+
+        init(profileId: String, topicId: String, intentOnly: Bool? = nil) throws {
+            guard validMobileUser(profileId) else { throw MobileRequestError.invalidRequest }
+            self.profileId = profileId
+            self.topicId = try uuid(topicId)
+            self.intentOnly = intentOnly
+        }
+    }
+
+    struct ProfileWrite: Encodable, Sendable {
+        let profileId: String
+        let topicId: String
+        let consentStatus: HightouchPushSubscriptionStatus
+        let expectedConsentVersion: String
+
+        init(profileId: String, topicId: String, consentStatus: HightouchPushSubscriptionStatus,
+             expectedConsentVersion: String) throws {
+            guard validMobileUser(profileId), !expectedConsentVersion.isEmpty else { throw MobileRequestError.invalidRequest }
+            self.profileId = profileId
+            self.topicId = try uuid(topicId)
+            self.consentStatus = consentStatus
+            self.expectedConsentVersion = expectedConsentVersion
+        }
     }
 }

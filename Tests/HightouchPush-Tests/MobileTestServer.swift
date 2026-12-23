@@ -12,14 +12,32 @@ final class MobileTestServer: MobileSending {
         let request: MobileRequest
         let environment: MobileEnvironment
         let credential: InstallationCredential
-        let jwt: String?
-        let reply: (MobileResponse) -> Void
+        let transmission: Result<URLRequest, Error>
+        let reply: @Sendable (MobileResponse) -> Void
+
+        init(request: MobileRequest, environment: MobileEnvironment, credential: InstallationCredential,
+             jwt: String?, reply: @escaping @Sendable (MobileResponse) -> Void) {
+            self.request = request
+            self.environment = environment
+            self.credential = credential
+            self.reply = reply
+            transmission = Result { try request.urlRequest(environment: environment, credential: credential, jwt: jwt) }
+        }
 
         var op: MobileOperation { request.operation }
-        var key: String? { request.key }
-        var fields: [String: Any] { request.bodyFields }
-        var wire: URLRequest {
-            get throws { try request.urlRequest(environment: environment, credential: credential, jwt: jwt) }
+        var wire: URLRequest { get throws { try transmission.get() } }
+        var key: String? { try? wire.value(forHTTPHeaderField: "Idempotency-Key") }
+        var jwt: String? {
+            guard let auth = try? wire.value(forHTTPHeaderField: "Authorization"), auth.hasPrefix("Bearer ") else { return nil }
+            return String(auth.dropFirst("Bearer ".count))
+        }
+        var fields: [String: Any] {
+            guard let body = try? wire.httpBody else { return [:] }
+            guard let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                XCTFail("Malformed request body for \(op)")
+                return [:]
+            }
+            return fields
         }
         func cancel() {} // A cancelled call can still commit and/or deliver a late response.
 
@@ -42,8 +60,9 @@ final class MobileTestServer: MobileSending {
     }
 
     func send(_ request: MobileRequest, environment: MobileEnvironment, credential: InstallationCredential,
-              jwt: String?, completion: @escaping (MobileResponse) -> Void) -> MobileCancellable {
-        let call = Call(request: request, environment: environment, credential: credential, jwt: jwt, reply: completion)
+              jwt: String?, completion: @escaping @Sendable (MobileResponse) -> Void) -> MobileCancellable {
+        let call = Call(request: request, environment: environment, credential: credential,
+                        jwt: jwt, reply: completion)
         condition.lock()
         pending.append(call)
         condition.signal()
@@ -109,7 +128,13 @@ final class MobileTestServer: MobileSending {
     func apply(_ call: Call) throws -> MobileResponse {
         let wire = try call.wire
         let fields = call.fields
-        let id = call.credential.deviceId
+        XCTAssertEqual(wire.value(forHTTPHeaderField: "X-Hightouch-App-Id"), call.environment.appId.lowercased())
+        let isProfile = call.op == .profileRead || call.op == .profileWrite
+        let secret = wire.value(forHTTPHeaderField: "X-Hightouch-Device-Secret")
+        XCTAssertTrue(secret == (isProfile ? nil : call.credential.secret), "Wrong device secret scope")
+        let id = try isProfile ? call.credential.deviceId :
+            XCTUnwrap(fields["deviceId"] as? String ?? wire.value(forHTTPHeaderField: "X-Hightouch-Device-Id"))
+        XCTAssertEqual(id, call.credential.deviceId)
         let key = call.key ?? fields["requestId"] as? String
         let receipt = key.flatMap { receipts[id]?[$0] }
         func success(_ outcome: String, _ data: [String: Any]) throws -> MobileResponse {
@@ -131,7 +156,7 @@ final class MobileTestServer: MobileSending {
         }
         // Unlike lifecycle writes, consent has no idempotency receipt. Keep
         // the committed choice even when the test drops the response.
-        if call.op == .profileRead || call.op == .profileWrite {
+        if isProfile {
             let topic = try XCTUnwrap(fields["topicId"] as? String)
             let profile = try XCTUnwrap(fields["profileId"] as? String)
             let scope = ProfileTopic(environment: call.environment.key, profile: Data(profile.utf8), topic: topic)

@@ -11,9 +11,12 @@ protocol MobileCancellable {
 }
 
 protocol MobileSending {
+    /// Delivery is asynchronous, including local failures. The client uses its serial
+    /// completion queue; callers must dispatch back to their own state owner.
+    /// Cancelling does not suppress completion or prove the request didn't commit.
     @discardableResult
     func send(_ request: MobileRequest, environment: MobileEnvironment, credential: InstallationCredential,
-              jwt: String?, completion: @escaping (MobileResponse) -> Void) -> MobileCancellable
+              jwt: String?, completion: @escaping @Sendable (MobileResponse) -> Void) -> MobileCancellable
 }
 
 extension URLSessionTask: MobileCancellable {}
@@ -32,6 +35,7 @@ final class MobileRedirectDelegate: NSObject, URLSessionTaskDelegate {
 
 final class MobileAPIClient: MobileSending {
     private let session: URLSession
+    private let completionQueue = DispatchQueue(label: "com.hightouch.push.mobile.completion")
 
     init(protocolClasses: [AnyClass]? = nil) {
         let configuration = URLSessionConfiguration.ephemeral
@@ -50,7 +54,7 @@ final class MobileAPIClient: MobileSending {
 
     @discardableResult
     func send(_ request: MobileRequest, environment: MobileEnvironment, credential: InstallationCredential,
-              jwt: String?, completion: @escaping (MobileResponse) -> Void) -> MobileCancellable {
+              jwt: String?, completion: @escaping @Sendable (MobileResponse) -> Void) -> MobileCancellable {
         let wire: URLRequest
         do {
             guard !Bundle.main.bundlePath.hasSuffix(".appex") else { throw MobileRequestError.invalidRequest }
@@ -59,18 +63,22 @@ final class MobileAPIClient: MobileSending {
             let failure: MobileResponse = (error as? MobileRequestError) == .invalidJWT
                 ? .failure(code: "jwt_invalid", status: 401, retryAfter: nil)
                 : .failure(code: "invalid_request", status: 400, retryAfter: nil)
-            DispatchQueue.global().async { completion(failure) }
+            completionQueue.async { completion(failure) }
             return UnsentRequest()
         }
 
         #if os(iOS) || targetEnvironment(macCatalyst)
         let background = request.operation.isLifecycleWrite ? MobileBackgroundTask() : nil
         #endif
-        let task = session.dataTask(with: wire) { [deviceId = credential.deviceId] data, response, error in
-            completion(.decode(data, response: response, error: error, request: request, deviceId: deviceId))
-            #if os(iOS) || targetEnvironment(macCatalyst)
-            if let background { DispatchQueue.main.async { background.end() } }
-            #endif
+        let expected = MobileResponse.Expectation(request, deviceId: credential.deviceId)
+        let task = session.dataTask(with: wire) { [completionQueue] data, response, error in
+            let result = MobileResponse.decode(data, response: response, error: error, expecting: expected)
+            completionQueue.async {
+                completion(result)
+                #if os(iOS) || targetEnvironment(macCatalyst)
+                if let background { DispatchQueue.main.async { background.end() } }
+                #endif
+            }
         }
         #if os(iOS) || targetEnvironment(macCatalyst)
         if let background {
@@ -84,10 +92,12 @@ final class MobileAPIClient: MobileSending {
 }
 
 #if os(iOS) || targetEnvironment(macCatalyst)
+@MainActor
 private final class MobileBackgroundTask {
     private var identifier: UIBackgroundTaskIdentifier = .invalid
 
-    @MainActor
+    nonisolated init() {}
+
     func start(_ task: URLSessionTask) {
         // The engine may have preempted this write while main was busy.
         guard task.state == .suspended else { return }
@@ -100,7 +110,6 @@ private final class MobileBackgroundTask {
         task.resume()
     }
 
-    @MainActor
     func end() {
         guard identifier != .invalid else { return }
         let previous = identifier
