@@ -267,6 +267,27 @@ final class MobileFacade_Tests: XCTestCase {
         XCTAssertEqual(legacy[keyPath: "device.token"] as? String, "abcd")
     }
 
+    func testLogoutAfterInstallationInvalidationClearsAnalyticsIdentity() throws {
+        HightouchPush.initialize(analytics: analytics, config: config)
+        HightouchPush.identify(userId: "A")
+        HightouchPush.register(token: Data([0xab, 0xcd]))
+        try answer(.register)
+        try answer(.link)
+
+        HightouchPush.register(token: Data([0xde, 0xad]))
+        try server.take(.token).reply(.failure(code: "installation_invalid", status: 401, retryAfter: nil))
+        engine.queue.sync {}
+        XCTAssertNil(HightouchPush.userId)
+        XCTAssertEqual(analytics.userId, "A")
+
+        HightouchPush.logout()
+        XCTAssertNil(analytics.userId)
+        analytics.track(name: "after logout")
+        let event = try XCTUnwrap(collector.events.last as? TrackEvent)
+        XCTAssertEqual(event.event, "after logout")
+        XCTAssertNil(event.userId)
+    }
+
     func testLogoutBeforeFirstUnlockResetsAnalyticsOnceAndUnlinksOnUnlock() throws {
         HightouchPush.initialize(analytics: analytics, config: config)
         HightouchPush.identify(userId: "A")

@@ -479,10 +479,8 @@ extension HightouchPush {
     public static func logout() {
         let binding = mobile
         if binding.mobile {
-            // Before first unlock the push record may be unreadable even
-            // though analytics still holds the previous user's identity.
-            let record = binding.record
-            let signedIn = record?.session != nil || (record == nil && analytics.userId != nil)
+            // Analytics can still be signed in after installation invalidation or before first unlock.
+            let signedIn = binding.record?.session != nil || analytics.userId != nil
             binding.engine?.logout()
             if signedIn { resetLocalUser() }
             return
