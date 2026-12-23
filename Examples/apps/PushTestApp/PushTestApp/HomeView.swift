@@ -1,48 +1,21 @@
 import SwiftUI
 import UIKit
 import UserNotifications
-import HightouchPush
+@_spi(HightouchInternal) import HightouchPush
 
 struct HomeView: View {
-    @Binding var isLoggedIn: Bool
+    @EnvironmentObject private var session: TestSession
+    let onWipe: () -> Void
     @State private var badgeCount: String = "3"
     @State private var badgeStatus: String = "Set a badge, background the app, then inspect the app icon."
-    @State private var autoClearBadgeOnForeground: Bool = PushTestAppConfig.autoClearBadgeOnForeground
 
     private var parsedBadgeCount: Int? {
         Int(badgeCount.trimmingCharacters(in: .whitespaces))
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    Text("Logged in as: \(HightouchPush.userId ?? "unknown")")
-
-                    NavigationLink("Push data log") {
-                        SilentPushLogView()
-                    }
-
-                    Divider()
-
-                    // wipeData() logs the user out, so return to the login screen like Logout does.
-                    DataCollectionPanel(onWipe: { isLoggedIn = false })
-
-                    badgeTestingPanel
-
-                    Button("Logout", role: .destructive) {
-                        HightouchPush.logout()
-                        isLoggedIn = false
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("home.logoutButton")
-                }
-                .padding()
-            }
-        }
-        .onAppear {
-            autoClearBadgeOnForeground = PushTestAppConfig.autoClearBadgeOnForeground
-        }
+        DataCollectionPanel(onWipe: onWipe)
+        badgeTestingPanel
     }
 
     private var badgeTestingPanel: some View {
@@ -68,14 +41,12 @@ struct HomeView: View {
             }
 
             Toggle("Auto-clear on foreground", isOn: Binding(
-                get: { autoClearBadgeOnForeground },
+                get: { session.config?.autoClearBadge ?? false },
                 set: { newValue in
-                    autoClearBadgeOnForeground = newValue
-                    UserDefaults.standard.set(
-                        newValue,
-                        forKey: PushTestAppConfig.autoClearBadgeDefaultsKey
-                    )
-                    AppDelegate.initializeFromStoredConfig()
+                    guard var config = session.config else { return }
+                    config.autoClearBadge = newValue
+                    config.save()
+                    session.initialize(config)
                     badgeStatus = newValue
                         ? "Auto-clear enabled. Set a badge, background, then reopen the app."
                         : "Auto-clear disabled."
@@ -111,59 +82,26 @@ struct HomeView: View {
     }
 }
 
-/// A snapshot of the SDK state the data collection panel displays.
-struct SDKStatus {
-    var isDataCollectionEnabled: Bool
-    var userId: String?
-    var anonymousId: String
-    var deviceId: String?
-    var apnsTokenHex: String?
-    var apnsRegistrationError: String?
-
-    static func read() -> SDKStatus {
-        SDKStatus(
-            isDataCollectionEnabled: HightouchPush.isDataCollectionEnabled,
-            userId: HightouchPush.userId,
-            anonymousId: HightouchPush.anonymousId,
-            deviceId: readDeviceId(),
-            apnsTokenHex: UserDefaults.standard.string(forKey: PushTestAppConfig.apnsTokenDefaultsKey),
-            apnsRegistrationError: UserDefaults.standard.string(
-                forKey: PushTestAppConfig.apnsRegistrationErrorDefaultsKey
-            )
-        )
-    }
-
-    /// `HightouchPush.deviceId` is internal to the SDK, so this reads the file its `DeviceIdStore`
-    /// writes: `<Application Support>/Hightouch/device-id` (under the bundle ID on Mac Catalyst).
-    /// The SDK creates it with the first push event, so it is absent on a fresh install until then.
-    private static func readDeviceId() -> String? {
-        guard var url = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first else { return nil }
-        #if targetEnvironment(macCatalyst)
-        url = url.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.hightouch.sdk")
-        #endif
-        url = url.appendingPathComponent("Hightouch").appendingPathComponent("device-id")
-        guard let stored = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
+private struct SDKStatus {
+    let isDataCollectionEnabled = HightouchPush.isDataCollectionEnabled
+    let userId = HightouchPush.userId
+    let anonymousId = HightouchPush.anonymousId
+    let link = String(describing: HightouchPush.linkState)
+    let deletion = String(describing: HightouchPush.dataDeletionStatus)
+    let diagnostics = HightouchPush.mobileDiagnostics
 }
 
-/// Data collection controls and a live view of the SDK state they change. Shown on both the
-/// login and home screens so collection can be turned back on before logging in after a wipe.
-struct DataCollectionPanel: View {
-    /// Called after `wipeData()`, which logs the user out.
-    var onWipe: () -> Void = {}
+private struct DataCollectionPanel: View {
+    @EnvironmentObject private var session: TestSession
+    let onWipe: () -> Void
 
-    @State private var status = SDKStatus.read()
+    @State private var status = SDKStatus()
     @State private var pushPermission = "checking…"
     @State private var lastAction: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Data Collection")
+            Text("Local & server state")
                 .font(.headline)
 
             statusRow(
@@ -172,17 +110,24 @@ struct DataCollectionPanel: View {
                 identifier: "status.dataCollectionEnabled",
                 valueColor: status.isDataCollectionEnabled ? .green : .red
             )
-            statusRow("User ID", value: status.userId ?? "none", identifier: "status.userId")
+            statusRow("Local user ID", value: status.userId ?? "none", identifier: "status.userId")
             statusRow("Anonymous ID", value: status.anonymousId, identifier: "status.anonymousId")
-            statusRow(
-                "Device ID",
-                value: status.deviceId ?? "not created yet",
-                identifier: "status.deviceId"
-            )
+            statusRow("Link state", value: status.link, identifier: "status.link")
+            statusRow("Data deletion", value: status.deletion, identifier: "status.deletion")
             statusRow("Push Permission", value: pushPermission, identifier: "status.pushPermission")
-            statusRow("APNs Token", value: apnsTokenDescription, identifier: "status.apnsToken")
+            statusRow("APNs", value: session.apnsStatus, identifier: "status.apnsToken")
+            Button("Request APNs callback") { session.requestAPNs() }
+            DisclosureGroup("Mobile diagnostics") {
+                ForEach(status.diagnostics.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
+                    statusRow(key, value: value, identifier: "status.\(key)")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
 
             Divider()
+
+            Toggle("Analytics enabled", isOn: $session.analyticsEnabled)
+                .accessibilityIdentifier("analytics.enabled")
 
             Button {
                 setDataCollectionEnabled(false)
@@ -222,22 +167,12 @@ struct DataCollectionPanel: View {
         .onAppear {
             refresh()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .pushTestAppRegistrationDidChange)) { _ in
-            refresh()
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            status = SDKStatus()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             refresh()
         }
-    }
-
-    private var apnsTokenDescription: String {
-        if let token = status.apnsTokenHex {
-            return token
-        }
-        if let error = status.apnsRegistrationError {
-            return "registration failed: \(error)"
-        }
-        return "not received yet"
     }
 
     private var hint: String {
@@ -265,23 +200,24 @@ struct DataCollectionPanel: View {
     }
 
     private func setDataCollectionEnabled(_ enabled: Bool) {
+        if !enabled { session.cancelLogin() }
         HightouchPush.setDataCollectionEnabled(enabled)
         lastAction = enabled
-            ? "Started data collection. A held APNs token is registered again for the current user."
+            ? "Started data collection. Request an APNs callback to re-enroll after deletion."
             : "Stopped data collection. Events are dropped on this device; the user is kept."
         refresh()
     }
 
     private func wipeData() {
-        let wipedUser = HightouchPush.userId ?? "anonymous device"
+        session.cancelLogin()
         HightouchPush.wipeData()
-        lastAction = "Wiped \(wipedUser): sent \"deleted\", stopped data collection and logged out."
+        lastAction = "Stopped collection and logged out. Check Data deletion for the server outcome."
         refresh()
         onWipe()
     }
 
     private func refresh() {
-        status = SDKStatus.read()
+        status = SDKStatus()
         Task {
             let description = await Self.pushPermissionDescription()
             await MainActor.run {
