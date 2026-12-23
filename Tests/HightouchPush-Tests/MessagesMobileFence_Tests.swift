@@ -11,7 +11,7 @@ final class MessagesMobileFence_Tests: XCTestCase {
         var token = "aabb"
         var confirmedUser: String? = "Jos\u{e9}"
         var confirmedToken = "aabb"
-        var generation = "install-1"
+        var deviceId = "install-1"
         var session = "session-1"
         var afterNextFence: (() -> Void)?
         var engine: MobileSyncEngine?
@@ -20,7 +20,7 @@ final class MessagesMobileFence_Tests: XCTestCase {
             if let engine { return engine.view.record?.inboxFence(userId: userId, token: token) }
             guard let confirmedUser, confirmedUser.utf8.elementsEqual(userId.utf8),
                   confirmedToken == token else { return nil }
-            let snapshot = "\(generation):\(session):\(confirmedToken)"
+            let snapshot = "\(deviceId):\(session):\(confirmedToken)"
             if let callback = afterNextFence {
                 afterNextFence = nil
                 callback()
@@ -98,6 +98,14 @@ final class MessagesMobileFence_Tests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-hightouch-device-token"), identity.token)
     }
 
+    func testReplacementDeviceDoesNotInheritSameUsersCooldown() throws {
+        try sync()
+        identity.deviceId = "install-2"
+        try sync()
+        try sync()
+        XCTAssertEqual(StubMessagesURLProtocol.requestCount, 2)
+    }
+
     func testNewTokenConfirmationDoesNotInheritSameUsersCooldown() throws {
         try sync()
         let original = "\(identity.owner.storageKey)\ninstall-1:session-1:aabb"
@@ -132,11 +140,15 @@ final class MessagesMobileFence_Tests: XCTestCase {
 
     func testEngineTokenRotationBypassesCooldownAndQueuesBehindStaleFetch() throws {
         let f = try RecoveryFixture()
-        try f.register(linked: true)
+        let deviceId = try f.register(linked: true)
         identity.engine = f.engine
         identity.owner = MessageOwner(kind: .userId, id: "A")
         identity.token = "aaaa"
         let initial = try XCTUnwrap(f.record?.inboxFence(userId: "A", token: "aaaa"))
+        let session = try XCTUnwrap(f.record?.session)
+        let link = try XCTUnwrap(f.record?.confirmed)
+        let ack = try XCTUnwrap(f.record?.acknowledged)
+        XCTAssertEqual(initial, .mobile(confirmation: "\(deviceId):\(session.id):\(link.key):\(ack.hash)"))
         try sync()
         try sync()
         XCTAssertEqual(StubMessagesURLProtocol.requestCount, 1)
@@ -164,7 +176,7 @@ final class MessagesMobileFence_Tests: XCTestCase {
         let owner = identity.owner
         let changes: [(Identity) -> Void] = [
             { $0.owner = MessageOwner(kind: .userId, id: "Jose\u{301}") }, // Same Swift string, distinct bytes.
-            { $0.generation = "install-2" },
+            { $0.deviceId = "install-2" },
             { $0.session = "session-2" },
             { $0.token = "ccdd" },
             { $0.confirmedUser = nil }

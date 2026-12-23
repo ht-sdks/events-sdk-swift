@@ -170,7 +170,10 @@ final class MobileFacade_Tests: XCTestCase {
         try answer(.token)
         XCTAssertNotNil(HightouchPush.inboxFence(userId: "A", token: "010203040506"))
         CepEventTracking.track(name: CepEventTracking.engagementEvents)
-        let diagnostics = String(describing: HightouchPush.mobileDiagnostics)
+        let fields = HightouchPush.mobileDiagnostics
+        XCTAssertEqual(fields["deviceId"], registration.credential.deviceId)
+        XCTAssertNil(fields["generation"])
+        let diagnostics = String(describing: fields)
         HightouchPush.logout()
         try answer(.logout)
         HightouchPush.wipeData()
@@ -353,8 +356,8 @@ extension MobileFacade_Tests {
                                                    status: .subscribed),
             await HightouchPush.getGuestSubscription(topicId: topic),
             await HightouchPush.updateGuestSubscription(.init("v1", for: ConsentBinding(
-                epoch: UUID(), environmentKey: "test", sessionId: nil, generation: mobileID(),
-                subject: .guest(deviceId: mobileID(), linkVersion: 0), topicId: topic
+                epoch: UUID(), environmentKey: "test", sessionId: nil, deviceId: mobileID(),
+                subject: .guest(linkVersion: 0), topicId: topic
             ), now: Date()), status: .unsubscribed)
         ]
         XCTAssertEqual(subscriptions, Array(repeating: .unavailable(.mobileAPINotConfigured), count: 5))

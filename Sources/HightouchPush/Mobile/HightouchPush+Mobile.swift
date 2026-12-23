@@ -143,7 +143,7 @@ extension HightouchPush {
     @_spi(HightouchInternal) public static var mobileDiagnostics: [String: String] {
         guard let r = mobile.record else { return ["unavailable": mobile.failure.rawValue] }
         var result = ["environment": r.environment.key, "baseURL": r.environment.baseURL.absoluteString,
-                      "deviceId": r.deviceId, "generation": r.generation, "installation": r.state.rawValue,
+                      "deviceId": r.deviceId, "installation": r.state.rawValue,
                       "logout": String(r.unlinking), "wipe": String(r.wipe),
                       "retryFloors": String(describing: r.floors),
                       "observedSuffix": String(r.observed?.value.suffix(4) ?? ""), "confirmedSuffix": r.acknowledged?.suffix ?? ""]
